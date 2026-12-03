@@ -66,7 +66,7 @@ Environment variables win per key over saved values.
 <tr><td width="230"><code>/canvas-lan:setup</code></td><td>Configure the bind IP, port and optional public origin.</td></tr>
 <tr><td width="230"><code>/canvas-lan:start</code></td><td>Enable the listener. The card appears only while the registered canvas answers.</td></tr>
 <tr><td width="230"><code>/canvas-lan:status</code></td><td>Show the effective IP and port with their source (<code>env</code>/<code>saved</code>), the listener state and the current LAN link.</td></tr>
-<tr><td width="230"><code>/canvas-lan:stop</code></td><td>Stop listening and disable automatic start until you start it again.</td></tr>
+<tr><td width="230"><code>/canvas-lan:stop</code></td><td>Stop listening. Opening a design or running <code>/canvas-lan:start</code> starts it again.</td></tr>
 </tbody>
 </table>
 
@@ -74,6 +74,7 @@ In the TUI, command results and errors stay in the transcript instead of the one
 
 ## Troubleshooting
 
+- **The card disappeared after `/reload`.** Reopen the design in Pi and use the new LAN link. `/canvas-lan:start` starts the proxy, not the design canvas.
 - **The browser shows "Gentle Design canvas is not running".** The port is still reserved but the local canvas stopped. Open a design in Gentle Shell and reload the page.
 - **No card, and `status` says the proxy is running with no URL.** There is no live canvas registration yet; opening a design registers it and starts the listener.
 - **Port already in use.** Pick another port in `/canvas-lan:setup`; a conflict is reported without killing the other process.

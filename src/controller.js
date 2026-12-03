@@ -78,9 +78,10 @@ const probeCanvasLiveness = async url => {
       enabled = true;
       return ensure(generation);
     },
-    async openCanvas(url) {
+    async openCanvas(url, { enable = false } = {}) {
       if (disposed) return status();
       const target = registry.register(url);
+      if (enable) enabled = true;
       proxy?.setTarget(target);
       return enabled ? ensure(generation) : status();
     },

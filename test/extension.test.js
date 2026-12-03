@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createController } from '../src/controller.js';
 import { installCanvasLan } from '../src/extension.js';
 
 const url = 'http://127.0.0.1:41234/abcdefghijklmnop/d/demo/';
@@ -656,4 +657,25 @@ test('saving a new port keeps the canvas registered for the next start', async t
   assert.match(f.entries.at(-1).data.lines[0], /^Canvas LAN: http:\/\/192\.168\.1\.20:34316\//);
   assert.equal(f.widgets.size, 1, 'the card returns with the preserved canvas');
   await f.emit('session_shutdown');
+});
+
+
+test('a fresh design open starts LAN after stop, but a status-only design result does not', async () => {
+  let starts = 0;
+  const f = fixture({ makeController: ({ config }) => createController({ config,
+    createProxy: () => ({ port: 34316, setTarget() {}, async start() { starts++; }, async stop() {} }),
+  }) });
+  try {
+    await f.commands.get('canvas-lan:stop').handler('', f.ctx);
+    const listed = await f.emit('tool_result', { toolName: 'gentle_design', details: { canvas: { running: true, url } }, content: [] });
+    assert.equal(listed, undefined);
+    assert.equal(starts, 0);
+    assert.equal(f.widgets.size, 0);
+    const opened = await f.emit('tool_result', { toolName: 'gentle_design', details: { url }, content: [] });
+    assert.equal(starts, 1);
+    assert.equal(f.widgets.size, 1);
+    assert.match(opened.content[0].text, /^Canvas LAN: http:/);
+  } finally {
+    await f.emit('session_shutdown');
+  }
 });

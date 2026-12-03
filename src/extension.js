@@ -154,12 +154,12 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
     void work.finally(() => pending.delete(work)).catch(() => {});
     return work;
   };
-  const open = (url, ctx) => track((async () => {
+  const open = (url, ctx, enable) => track((async () => {
     if (closed) return;
     try {
       const instance = await getController();
       if (closed) return;
-      const state = await instance.openCanvas(url);
+      const state = await instance.openCanvas(url, { enable });
       if (!closed && state.running) links = { lanUrl: state.lanUrl, shortUrl: state.shortUrl };
       report(ctx, state, false);
       return state;
@@ -175,8 +175,8 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
     const wrapped = function (text, ...args) {
       const result = original.call(this, text, ...args);
       if (!closed && typeof text === 'string') {
-        const url = text.match(noticeUrl)?.[1];
-        if (url) void open(url, ctx);
+        const notice = text.match(noticeUrl);
+        if (notice) void open(notice[1], ctx, notice[0].startsWith('Design canvas:'));
         else if (text === 'Design canvas stopped.' || text === 'No design canvas is running.') clearCanvas();
       }
       return result;
@@ -350,18 +350,18 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
       : 'Canvas LAN proxy is not running. Use /canvas-lan:start to enable it.');
     showStatus(ctx, lines);
   });
-  command('canvas-lan:stop', 'Stop the LAN design-canvas proxy', async ctx => {
+  command('canvas-lan:stop', 'Stop the LAN proxy until a design opens or you start it', async ctx => {
     clearLinks();
     if (controller) await controller.stop();
     else await (await getController()).stop();
-    showNotice(ctx, 'Canvas LAN proxy stopped. Automatic start is disabled until /canvas-lan:start.');
+    showNotice(ctx, 'Canvas LAN proxy stopped. Open a design or run /canvas-lan:start.');
   });
   pi.on('tool_result', async (event, ctx) => {
     if (closed || event.toolName !== 'gentle_design' || event.isError) return;
     const url = event.details?.url ?? event.details?.canvas?.url;
     if (typeof url !== 'string') return;
     watch(ctx);
-    const state = await open(url, ctx);
+    const state = await open(url, ctx, typeof event.details?.url === 'string');
     if (event.toolCallId) observedCalls.add(event.toolCallId);
     if (closed || !state?.running || !state.lanUrl) return;
     return {
@@ -378,7 +378,7 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
     const details = event.result?.details;
     if (details?.stopped === true || details?.canvas?.running === false) clearCanvas();
     const url = details?.url ?? details?.canvas?.url;
-    if (typeof url === 'string') await open(url, ctx);
+    if (typeof url === 'string') await open(url, ctx, typeof details?.url === 'string');
   });
   pi.on('agent_settled', (_event, ctx) => track(showLinks(ctx)));
   pi.on('session_shutdown', async () => {

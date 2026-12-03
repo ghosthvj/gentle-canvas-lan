@@ -6,8 +6,9 @@ construction time. `createProxy` and `probeCanvas` are injection seams for tests
 
 ## Operations
 
-- `openCanvas(url)` — validate and replace the registration, point the proxy at it,
-  and start unless the listener was stopped. An invalid URL leaves the previous
+- `openCanvas(url, {enable?})` — validate and replace the registration, point the
+  proxy at it, and start unless the listener was stopped. A fresh design open passes
+  `enable: true` to start even after a stop. An invalid URL leaves the previous
   target untouched.
 - `start()` — enable and bind the listener, then return the state. A missing upstream
   is allowed: requests receive the proxy's explained `502` page.
