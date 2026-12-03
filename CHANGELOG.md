@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3] - 2026-12-03
+
+- Opening a design starts the LAN proxy even after `/canvas-lan:stop`.
+  Listing or refreshing the current canvas does not restart a stopped proxy.
+- If `/reload` removes the Canvas LAN card, reopen the design in Pi and use the
+  new LAN link. `/canvas-lan:start` starts the proxy, not the local canvas.
+
 ## [0.1.2] - 2026-11-10
 
 Security hardening of the LAN-exposed proxy, from the 2026-11 security audit
