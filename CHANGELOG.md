@@ -11,8 +11,9 @@
   else's design. Every live registration now gets its own code, stable for that
   registration and released with it. A card's link no longer survives reopening a
   design; the new link replaces it.
-- New plain-text index at `GET /` listing the live canvases: slug, age and link. It
-  never redirects, is `no-store`, and shows only what a visitor could already follow.
+- New index page at `GET /` listing the live canvases: slug, age and link. It never
+  redirects, is `no-store`, carries a `default-src 'none'` policy, escapes every
+  slug it renders, and shows only what a visitor could already follow.
 - Attached registrations are **leases** (30 s by default, renewed every 10 s). A session
   that dies without unregistering — `kill -9`, closed terminal — is reaped instead of
   being forwarded to forever. Configurable through `GENTLE_CANVAS_LAN_LEASE_TTL_MS` and

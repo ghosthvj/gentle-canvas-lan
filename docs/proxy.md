@@ -33,8 +33,11 @@ two live canvases keep two links: a code is stable while its registration lives 
 released when it is replaced, revoked or reaped. A missing or unknown code is `404`, no
 owner canvas is `502`, and only `GET` redirects.
 
-`GET /` answers a plain-text index of the live canvases — slug, age and short link —
-with `cache-control: no-store`. It never redirects, it obeys the same `Host` gate as
+`GET /` answers a small HTML index of the live canvases — slug, age and short link —
+with `cache-control: no-store` and a `default-src 'none'` policy. It is emitted from
+this module as one string, the same way the explained `502` page is, because the
+package has no frontend build. Every rendered field is HTML-escaped: a design slug
+arrives from an upstream canvas path and is not ours to trust. It never redirects, it obeys the same `Host` gate as
 every other request, and it shows only what a visitor could already follow: never the
 upstream token and never anything about the control plane.
 

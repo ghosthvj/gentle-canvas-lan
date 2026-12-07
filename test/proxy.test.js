@@ -343,7 +343,7 @@ test('each registration keeps its own short code and never upstreams', async t =
   await proxy.stop();
 });
 
-test('the index lists live canvases as plain text and never redirects', async t => {
+test('the index lists live canvases as an html page and never redirects', async t => {
   const f = await fixture(t);
   const own = 'AbCdEfGhIjKlMnOp';
   f.proxy.setTarget({ origin: f.origin, token, url: `${f.origin}/${token}/d/own-canvas/?view=1` }, own);
@@ -356,22 +356,29 @@ test('the index lists live canvases as plain text and never redirects', async t 
   });
   const index = await f.request('/', {});
   assert.equal(index.status, 200);
-  assert.match(index.headers['content-type'], /^text\/plain/);
+  assert.match(index.headers['content-type'], /^text\/html/);
   assert.equal(index.headers['cache-control'], 'no-store');
+  assert.match(index.headers['content-security-policy'], /default-src 'none'/);
   assert.equal(index.headers.location, undefined, 'the index never redirects');
-  assert.match(index.body, /own-canvas - \d+s - https:\/\/canvas\.example\.test\/s\/AbCdEfGhIjKlMnOp/);
-  assert.match(index.body, /guest-canvas - \d+s - https:\/\/canvas\.example\.test\/s\/GvstAbCdEfGhIjKl/);
+  assert.match(index.body, /<span class="name">own-canvas<\/span>/);
+  assert.match(index.body, /<span class="name">guest-canvas<\/span>/);
+  assert.match(index.body, /href="\/s\/AbCdEfGhIjKlMnOp"/);
+  assert.match(index.body, /href="\/s\/GvstAbCdEfGhIjKl"/);
+  assert.match(index.body, /<span class="count">2 live<\/span>/);
+  assert.match(index.body, /Served from <code>https:\/\/canvas\.example\.test<\/code>/);
   assert.doesNotMatch(index.body, new RegExp(token), 'the index never exposes the upstream token');
   assert.equal(f.seen.length, 0, 'the index never reaches upstream');
   assert.equal((await f.request('/', { method: 'POST' })).status, 404, 'only GET shows the index');
   assert.equal((await f.request('/', { headers: { host: 'evil.test' } })).status, 421);
-  assert.match((await f.request('/', {})).body, /no canvas is registered|own-canvas/i);
+  assert.match((await f.request('/', {})).body, /own-canvas/i);
   await f.proxy.setTarget(null);
   assert.match((await f.request('/', {})).body, /guest-canvas/, 'a guest outlives the owner canvas');
   f.proxy.removeGuest(guestToken);
   const empty = await f.request('/', {});
   assert.equal(empty.status, 200);
-  assert.match(empty.body, /No canvas is registered on this endpoint/);
+  assert.match(empty.body, /No canvas is registered on this endpoint\./);
+  assert.match(empty.body, /Open a design and it appears here\./);
+  assert.match(empty.body, /<span class="count">0 live<\/span>/);
 });
 
 test('missing/unreachable target, bounded headers and aborted response are contained', { timeout: 12000 }, async t => {
@@ -494,4 +501,16 @@ test('index refusals are counted by the failure bucket without throttling reads'
     'a refused index request counts like any other capability failure');
   assert.equal((await request('GET')).status, 200,
     'a legitimate read is never throttled by refusals around it');
+});
+
+test('a hostile design slug is escaped into the index instead of rendered', async t => {
+  const f = await fixture(t);
+  const hostile = 'x'.repeat(16);
+  f.proxy.setTarget({ origin: f.origin, token, url: `${f.origin}/${token}/d/${'"><img src=x onerror=alert(1)>'}/?v=1` }, 'AbCdEfGhIjKlMnOp');
+  const index = await f.request('/', {});
+  assert.equal(index.status, 200);
+  assert.doesNotMatch(index.body, /<img src=x/, 'a slug never becomes markup');
+  assert.match(index.body, /&lt;img src=x onerror=alert\(1\)&gt;|%3Cimg|canvas/,
+    'the slug is present as text, or falls back to the generic label');
+  assert.doesNotMatch(index.body, /onerror=alert\(1\)>/, 'no unescaped attribute can escape');
 });
