@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createCanvasRegistry } from './config.js';
+import { defaultDiscoveryPath, EndpointBusyError, isProcessAlive, probeOwner, readDiscovery } from './discovery.js';
 import { createCanvasProxy } from './proxy.js';
 
 // Any HTTP answer proves the local canvas server is alive; only a refused
@@ -16,7 +17,9 @@ const probeCanvasLiveness = async url => {
   }
 };
 
-/** Session-scoped controller. Stop invalidates starts immediately, before queueing cleanup. */export function createController({ config, createProxy = createCanvasProxy, probeCanvas = probeCanvasLiveness }) {
+/** Session-scoped controller. Stop invalidates starts immediately, before queueing cleanup. */
+export function createController({ config, createProxy = createCanvasProxy, probeCanvas = probeCanvasLiveness,
+  discoveryPath = defaultDiscoveryPath(), isAlive = isProcessAlive, probeRecord = probeOwner }) {
   const registry = createCanvasRegistry();
   // Stable short capability for the card: fits one terminal line and redirects
   // to whichever canvas is currently registered.
@@ -39,6 +42,8 @@ const probeCanvasLiveness = async url => {
     const local = current && new URL(current.url);
     return {
       running, enabled: enabled && !disposed,
+      // A session either owns the endpoint or has no LAN access of its own.
+      role: running ? 'owner' : null,
       port: running ? proxy.port : null,
       localUrl: current?.url ?? null,
       lanUrl: running && local ? `${config.publicOrigin}${local.pathname}${local.search}` : null,
@@ -50,6 +55,21 @@ const probeCanvasLiveness = async url => {
     proxy = null;
     running = false;
     if (current) await current.stop();
+  };
+  // A busy port is not automatically a failure to hide behind a generic message:
+  // classify it so the notice can name the endpoint and its owner. Classification
+  // is advisory and never replaces the bind error with a guess.
+  const classify = async error => {
+    if (error?.code !== 'EADDRINUSE') return error;
+    let owner = null;
+    try {
+      const record = await readDiscovery(discoveryPath);
+      if (record && record.ip === config.host && record.port === config.port) {
+        const alive = isAlive(record.pid);
+        owner = { pid: record.pid, alive, answers: alive ? await probeRecord(record) : false };
+      }
+    } catch { owner = null; }
+    return new EndpointBusyError(config.host, config.port, owner);
   };
   const ensure = ticket => enqueue(async () => {
     if (disposed || !enabled || ticket !== generation) return status();
@@ -66,7 +86,7 @@ const probeCanvasLiveness = async url => {
       }
     } catch (error) {
       await close();
-      throw error;
+      throw await classify(error);
     }
     return status();
   });

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createController } from '../src/controller.js';
+import { EndpointBusyError } from '../src/discovery.js';
 import { installCanvasLan } from '../src/extension.js';
 
 const url = 'http://127.0.0.1:41234/abcdefghijklmnop/d/demo/';
@@ -678,4 +679,39 @@ test('a fresh design open starts LAN after stop, but a status-only design result
   } finally {
     await f.emit('session_shutdown');
   }
+});
+
+test('a failed open names the bind failure and retires the previous link', async () => {
+  const lanUrl = 'http://192.168.1.20:34316/abcdefghijklmnop/d/demo/';
+  let busy = false;
+  const state = () => (busy
+    ? { running: false, localUrl: url, lanUrl: null, shortUrl: null }
+    : { running: true, localUrl: url, lanUrl, shortUrl: 'http://192.168.1.20:34316/s/0123456789abcdef' });
+  const f = fixture({
+    makeController: () => ({
+      status: state,
+      async openCanvas() {
+        if (busy) throw new EndpointBusyError('192.168.1.20', 34316, { pid: 4242, alive: true, answers: true });
+        return state();
+      },
+      async checkCanvas() { return !busy; },
+      clearCanvas() {},
+      async shutdown() {},
+    }),
+  });
+  await f.emit('session_start');
+  await f.emit('tool_result', { toolName: 'gentle_design', details: { url }, content: [] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(f.widgets.has('canvas-lan-links'), true, 'a healthy open advertises the link');
+
+  busy = true;
+  await f.emit('tool_result', { toolName: 'gentle_design', details: { url }, content: [] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(f.widgets.has('canvas-lan-links'), false, 'a failed open retires the stale link');
+  const [text, level] = f.notices.at(-1);
+  assert.equal(level, 'error');
+  assert.match(text, /192\.168\.1\.20:34316/);
+  assert.match(text, /pid 4242/);
+  assert.doesNotMatch(text, /Check the configured address and port/, 'the generic sentence is gone');
+  await f.emit('session_shutdown');
 });
