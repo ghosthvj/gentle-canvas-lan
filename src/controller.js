@@ -30,10 +30,10 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   discoveryPath = defaultDiscoveryPath(), isAlive = isProcessAlive, probeRecord = probeOwner,
   fetchImpl = fetch, createControl = createControlPlane, maxRegistrations }) {
   const registry = createCanvasRegistry();
-  // Stable short capability for the card: fits one terminal line and redirects
-  // to whichever canvas is currently registered.
-  // Hex avoids trailing '-'/'_' ambiguity in the narrow card while keeping 64 bits.
-  const shortCode = randomBytes(8).toString('hex');
+  // Short capability for the canvas this session registers. It is re-minted on
+  // every registration, so a rotated canvas gets its own link instead of
+  // inheriting one that pointed at the canvas it replaced.
+  let shortCode = randomBytes(8).toString('hex');
   // Per-process identity: the record an owner publishes and the identity a
   // client presents to the owner's control plane are the same session marker.
   const instanceId = randomBytes(12).toString('base64url');
@@ -149,7 +149,7 @@ export function createController({ config, createProxy = createCanvasProxy, prob
     let nextControl = null;
     try {
       nextControl = createControl({
-        secret, instanceId, shortCode, publicOrigin: config.publicOrigin,
+        secret, instanceId, publicOrigin: config.publicOrigin,
         ...(maxRegistrations !== undefined ? { maxRegistrations } : {}),
         admit: entry => { bound.addGuest(entry); },
         release: entry => { bound.removeGuest(entry.token); },
@@ -204,8 +204,8 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       return status();
     }
     if (owning && proxy) return status();
-    const next = createProxy({ ...config, shortCode });
-    next.setTarget(registry.current);
+    const next = createProxy({ ...config });
+    next.setTarget(registry.current, shortCode);
     proxy = next;
     try {
       await next.start();
@@ -257,7 +257,8 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       if (disposed) return status();
       const target = registry.register(url);
       if (enable) enabled = true;
-      proxy?.setTarget(target);
+      shortCode = randomBytes(8).toString('hex');
+      proxy?.setTarget(target, shortCode);
       return enabled ? ensure(generation) : status();
     },
     async checkCanvas() {

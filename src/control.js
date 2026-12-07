@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { parseCanvasUrl } from './config.js';
 import { INSTANCE_ID_PATTERN, SECRET_PATTERN } from './discovery.js';
 
@@ -31,7 +31,7 @@ export class RegistrationError extends Error {
  * displace the owner's own canvas, and the book never overrides the proxy.
  */
 export function createControlPlane({
-  secret, instanceId, shortCode, publicOrigin,
+  secret, instanceId, publicOrigin,
   maxRegistrations = 16, maxBodyBytes = 8192, maxConnections = 16,
   failureLimit = 30, failureWindowMs = 60000, requestTimeoutMs = 5000,
   admit = () => {}, release = () => {}, taken = () => false,
@@ -41,9 +41,6 @@ export function createControlPlane({
   }
   if (typeof instanceId !== 'string' || !INSTANCE_ID_PATTERN.test(instanceId)) {
     throw new Error('Invalid control plane instance');
-  }
-  if (typeof shortCode !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(shortCode)) {
-    throw new Error('Invalid short code');
   }
   const external = new URL(publicOrigin);
   if (!['http:', 'https:'].includes(external.protocol) || external.origin !== publicOrigin) {
@@ -83,6 +80,9 @@ export function createControlPlane({
       canvasId: randomUUID(), instanceId: instance,
       url: parsed.url, origin: parsed.origin, token: parsed.token,
       path: `${location.pathname}${location.search}`,
+      // One code per registration: the endpoint holds a link per live canvas
+      // instead of one pointing at whichever registered last.
+      code: randomBytes(8).toString('hex'),
     });
     if (mine) {
       book.delete(mine.token);
@@ -220,7 +220,7 @@ export function createControlPlane({
         return respond(200, {
           canvasId: entry.canvasId, token: entry.token,
           lanUrl: `${publicOrigin}${entry.path}`,
-          shortUrl: `${publicOrigin}/s/${shortCode}`,
+          shortUrl: `${publicOrigin}/s/${entry.code}`,
         });
       }
       unregister(payload.canvasId, payload.instanceId);

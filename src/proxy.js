@@ -40,8 +40,15 @@ function safeEqual(a, b) {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-function validateTarget(target) {
-  if (target === null) return null;
+// A short code is minted per registration, so the endpoint can hold one per live
+// canvas instead of one for whichever canvas registered last.
+const CODE = /^[A-Za-z0-9_-]{16,128}$/;
+function validateCode(code) {
+  if (typeof code !== 'string' || !CODE.test(code)) throw new Error('Invalid short code');
+  return code;
+}
+
+function validateTarget(target) {  if (target === null) return null;
   // URL.origin omits :80, so canonical loopback HTTP denotes that explicit default.
   const match = typeof target?.origin === 'string' && /^http:\/\/127\.0\.0\.1(?::([0-9]+))?$/.exec(target.origin);
   if (!match || Number(match[1] ?? 80) < 1 || Number(match[1] ?? 80) > 65535 ||
@@ -93,7 +100,7 @@ function extendCsp(value, origin, publicOrigin) {
 }
 
 /** Explicit endpoint only: registration and lifecycle serialization belong to the controller. */
-export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBodyBytes = 50 * 1024 * 1024,
+export function createCanvasProxy({ host, port, publicOrigin, maxBodyBytes = 50 * 1024 * 1024,
   maxConnections = 64, failureLimit = 30, failureWindowMs = 60000 }) {
   if (typeof host !== 'string' || !host.trim() || !Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error('Invalid proxy endpoint');
@@ -108,15 +115,20 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
   if (!['http:', 'https:'].includes(external.protocol) || external.origin !== publicOrigin) {
     throw new Error('Invalid public origin');
   }
-  if (shortCode !== undefined && (typeof shortCode !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(shortCode))) {
-    throw new Error('Invalid short code');
-  }
   let target = null;
   // Guest canvases registered by sibling sessions (via the control plane). The
   // owner's own entry stays in `target` and guests never displace it: a binding
   // with a taken token is refused, not replaced.
   const guests = new Map();
   let registrations = 0;
+  // Age and slug are index-only presentation; the forwarding path never reads them.
+  const describeAge = at => {
+    const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
+    return `${Math.round(seconds / 3600)}h`;
+  };
+  const slugOf = path => /\/d\/([^/]+)\//.exec(path ?? '')?.[1] ?? 'canvas';
   let boundPort = null;
   const sockets = new Set();
   const active = new Set();
@@ -127,6 +139,23 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
     }
   };
   const failures = new Map();
+  const renderIndex = () => {
+    const rows = [];
+    for (const entry of [target, ...guests.values()]) {
+      if (!entry?.path || !entry.code) continue;
+      rows.push(`${slugOf(entry.path)} - ${describeAge(entry.at)} - ${publicOrigin}/s/${entry.code}`);
+    }
+    rows.sort();
+    return rows.length ? `${rows.join('\n')}\n` : 'No canvas is registered on this endpoint.\n';
+  };
+  const entryByCode = code => {
+    if (typeof code !== 'string' || !CODE.test(code)) return null;
+    if (target?.code && safeEqual(target.code, code)) return target;
+    for (const entry of guests.values()) {
+      if (entry.code && safeEqual(entry.code, code)) return entry;
+    }
+    return null;
+  };
   // Expire failure buckets so a corrected peer recovers without a restart.
   const sweeper = setInterval(() => {
     const now = Date.now();
@@ -165,16 +194,25 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
       req.resume();
     };
     if (req.headers.host !== external.host) return fail(421);
-    if (shortCode && safeEqual(req.url ?? '', `/s/${shortCode}`)) {
-      // One short code for the whole endpoint follows the most recently
-      // registered canvas with a public path — the documented 0.1.0 behaviour.
-      // Per-canvas codes and the `/` index arrive with the next slice.
-      let newest = target?.path ? target : null;
-      for (const entry of guests.values()) {
-        if (entry.path && (!newest || entry.seq > newest.seq)) newest = entry;
-      }
-      if (!newest?.path || req.method !== 'GET') return fail(target ? 404 : 502);
-      res.writeHead(302, { location: `${publicOrigin}${newest.path}`, 'cache-control': 'no-store' });
+    // The index is a plain-text list of what is live. It never redirects and it
+    // shows only what a viewer could already follow: a short code, never the
+    // upstream token and never anything about the control plane.
+    if ((req.url ?? '').split('?')[0] === '/') {
+      if (req.method !== 'GET') return fail(404);
+      const body = renderIndex();
+      res.writeHead(200, {
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-length': Buffer.byteLength(body),
+      });
+      return res.end(body);
+    }
+    if ((req.url ?? '').startsWith('/s/')) {
+      // Each code resolves to the registration it was minted for, so two live
+      // canvases keep two links instead of fighting over one.
+      const found = entryByCode((req.url ?? '').split('?')[0].slice(3));
+      if (!found?.path || req.method !== 'GET') return fail(target ? 404 : 502);
+      res.writeHead(302, { location: `${publicOrigin}${found.path}`, 'cache-control': 'no-store' });
       return res.end();
     }
     // The forwarding target is chosen by the upstream token in the first path
@@ -276,12 +314,14 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
 
   return {
     get port() { return boundPort; },
-    setTarget(next) {
+    setTarget(next, code) {
       const validated = validateTarget(next);
+      const validCode = code === undefined ? undefined : validateCode(code);
       if (validated && target && validated.origin === target.origin &&
-          validated.token === target.token && validated.path === target.path) return;
+          validated.token === target.token && validated.path === target.path &&
+          target.code === validCode) return;
       const previous = target;
-      target = validated && { ...validated, seq: ++registrations };
+      target = validated && { ...validated, ...(validCode ? { code: validCode } : {}), seq: ++registrations, at: Date.now() };
       // Rotation retires the streams of the entry it replaced, not the others.
       if (previous) cancelActive(previous);
     },
@@ -298,7 +338,7 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
       // refused upstream, so control-plane callers must not admit it here.
       if (target && safeEqual(target.token, validated.token)) throw new Error('Canvas target is owned');
       if (guests.has(validated.token)) throw new Error('Canvas target is registered');
-      const stored = Object.freeze({ ...validated, canvasId: entry.canvasId, instanceId: entry.instanceId, seq: ++registrations });
+      const stored = Object.freeze({ ...validated, code: validateCode(entry.code), canvasId: entry.canvasId, instanceId: entry.instanceId, seq: ++registrations, at: Date.now() });
       guests.set(stored.token, stored);
       return stored;
     },

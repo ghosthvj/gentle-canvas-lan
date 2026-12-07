@@ -40,7 +40,8 @@ test('register starts lazily; rotates target and preserves selected path on fixe
   const other = `http://127.0.0.1:40124/${'z'.repeat(32)}/`;
   const next = await c.openCanvas(other);
   assert.equal(next.port, first.port);
-  assert.equal(next.shortUrl, first.shortUrl, 'short capability survives canvas rotation');
+  assert.match(next.shortUrl, /\/s\/[0-9a-f]{16}$/);
+  assert.notEqual(next.shortUrl, first.shortUrl, 'a new registration mints its own code');
   assert.equal(f.calls.starts, 1);
   assert.equal(f.calls.targets.at(-1).origin, 'http://127.0.0.1:40124');
   const before = c.status();
@@ -422,17 +423,21 @@ test('a second session attaches through the live owner and both canvases serve',
   assert.equal(attached.role, 'client');
   assert.equal(attached.localUrl, `${clientOrigin}/${clientCanvasToken}/?view=2`);
   assert.equal(attached.lanUrl, `http://canvas.test:34316/${clientCanvasToken}/?view=2`);
-  assert.equal(attached.shortUrl, `http://canvas.test:34316/s/${code}`);
+  assert.match(attached.shortUrl, /^http:\/\/canvas\.test:34316\/s\/[0-9a-f]{16}$/);
+  assert.notEqual(attached.shortUrl, opened.shortUrl, "the guest gets its own code, not the owner's");
 
   const guestPage = await lanRequest(lanPort, `/${clientCanvasToken}/?view=2`);
   assert.equal(guestPage.status, 200);
   assert.equal(guestPage.body, 'client-canvas', 'the client canvas forwards through the owner');
   const ownerPage = await lanRequest(lanPort, `/${ownerCanvasToken}/d/demo/?view=1`);
   assert.equal(ownerPage.body, 'owner-canvas', "attaching never displaces the owner's own canvas");
-  const shorts = await lanRequest(lanPort, `/s/${code}`);
+  const shorts = await lanRequest(lanPort, `/s/${attached.shortUrl.split('/s/')[1]}`);
   assert.equal(shorts.status, 302);
   assert.equal(shorts.headers.location, `http://canvas.test:34316/${clientCanvasToken}/?view=2`,
-    'the single short code follows the most recent registration');
+    "a guest code resolves to the guest's own canvas");
+  const ownShort = await lanRequest(lanPort, `/s/${opened.shortUrl.split('/s/')[1]}`);
+  assert.equal(ownShort.headers.location, `http://canvas.test:34316/${ownerCanvasToken}/d/demo/?view=1`,
+    "the owner's code still resolves to the owner's canvas");
   assert.equal((await lanRequest(lanPort, '/s/wrongwrongwrongwron')).status, 404);
 
   // Client stop unregisters and leaves the owner completely alive.

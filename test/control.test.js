@@ -89,7 +89,7 @@ test('registration validates loopback targets and never echoes them back', async
   assert.match(payload.canvasId, /^[0-9a-f-]{36}$/);
   assert.equal(payload.token, canvasToken);
   assert.equal(payload.lanUrl, `${publicOrigin}/abcdefghijklmnop/d/demo/?view=1`);
-  assert.equal(payload.shortUrl, `${publicOrigin}/s/${shortCode}`);
+  assert.match(payload.shortUrl, new RegExp(`^${publicOrigin}/s/[0-9a-f]{16}$`));
   assert.doesNotMatch(answer.text, /127\.0\.0\.1:40123/, 'the local origin never echoes');
   assert.equal(admissions.length, 1);
   assert.equal(admissions[0].instanceId, instanceId);
@@ -280,7 +280,7 @@ test('registerCanvas and unregisterCanvas only accept a well-formed answer', asy
   assert.match(answer.canvasId, /^[0-9a-f-]{36}$/);
   assert.equal(answer.token, canvasToken);
   assert.equal(answer.lanUrl, `${publicOrigin}/abcdefghijklmnop/d/demo/?view=1`);
-  assert.equal(answer.shortUrl, `${publicOrigin}/s/${shortCode}`);
+  assert.match(answer.shortUrl, new RegExp(`^${publicOrigin}/s/[0-9a-f]{16}$`));
   assert.equal(await unregisterCanvas(record, answer.canvasId, instanceId), true);
 
   await assert.rejects(registerCanvas({ controlPort: 1, secret: 't'.repeat(43) }, canvasUrl, instanceId));
@@ -296,13 +296,14 @@ test('a registered guest is served by the proxy while the owner canvas keeps its
   upstream.listen(0, '127.0.0.1');
   await once(upstream, 'listening');
   const origin = `http://127.0.0.1:${upstream.address().port}`;
-  const proxy = createCanvasProxy({ host: '127.0.0.1', port: 0, publicOrigin, shortCode });
+  const ownCode = 'AbCdEfGhIjKlMnOp';
+  const proxy = createCanvasProxy({ host: '127.0.0.1', port: 0, publicOrigin });
   await proxy.start();
   t.after(async () => { await proxy.stop(); await new Promise(r => { upstream.close(r); upstream.closeAllConnections(); }); });
-  proxy.setTarget({ origin, token: canvasToken, url: `${origin}/abcdefghijklmnop/d/demo/?view=1` });
+  proxy.setTarget({ origin, token: canvasToken, url: `${origin}/abcdefghijklmnop/d/demo/?view=1` }, ownCode);
 
   const p = createControlPlane({
-    secret, instanceId, publicOrigin, shortCode,
+    secret, instanceId, publicOrigin,
     admit: entry => proxy.addGuest(entry),
     release: entry => proxy.removeGuest(entry.token),
     taken: token => proxy.hasTarget(token),
@@ -323,11 +324,11 @@ test('a registered guest is served by the proxy while the owner canvas keeps its
   const ownerPage = await lan(`/${canvasToken}/`);
   assert.equal(ownerPage.status, 200, "the owner's own canvas is never displaced");
 
-  const shorts = await lan(`/s/${shortCode}`);
+  const shorts = await lan(`/s/${JSON.parse(register.text).shortUrl.split('/s/')[1]}`);
   assert.deepEqual(
     { status: shorts.status, location: shorts.headers.location },
     { status: 302, location: `${publicOrigin}/${guestToken}/d/demo/?v=2` },
-    'the single short code follows the most recent registration',
+    'the code minted for that registration resolves to it',
   );
 
   const { canvasId } = JSON.parse(register.text);
@@ -336,11 +337,8 @@ test('a registered guest is served by the proxy while the owner canvas keeps its
   });
   assert.equal(detach.status, 200);
   assert.equal((await lan(`/${guestToken}/`)).status, 404, 'the detached canvas is no longer forwarded to');
-  assert.deepEqual(
-    { status: (await lan(`/s/${shortCode}`)).status, location: (await lan(`/s/${shortCode}`)).headers.location },
-    { status: 302, location: `${publicOrigin}/abcdefghijklmnop/d/demo/?view=1` },
-    'the short code falls back to the remaining newest canvas',
-  );
+  assert.equal((await lan(`/s/${JSON.parse(register.text).shortUrl.split('/s/')[1]}`)).status, 404,
+    'a detached registration loses its code');
   assert.equal((await lan(`/${canvasToken}/`)).status, 200);
 });
 
@@ -350,12 +348,13 @@ test('an endpoint whose owner has no canvas still explains itself to a browser',
   await once(upstream, 'listening');
   const origin = `http://127.0.0.1:${upstream.address().port}`;
   t.after(async () => { await upstream.close(); upstream.closeAllConnections(); });
-  const proxy = createCanvasProxy({ host: '127.0.0.1', port: 0, publicOrigin, shortCode });
+  const proxy = createCanvasProxy({ host: '127.0.0.1', port: 0, publicOrigin });
   await proxy.start();
   t.after(() => proxy.stop());
   const guestToken = 'GvstAbCdEfGhIjKl';
+  const guestCode = 'GuStAbCdEfGhIjKl';
   proxy.addGuest({ canvasId: '11111111-1111-1111-1111-111111111111', instanceId: otherInstance,
-    origin, token: guestToken, url: `${origin}/${guestToken}/?v=2` });
+    code: guestCode, origin, token: guestToken, url: `${origin}/${guestToken}/?v=2` });
   const lan = async path => controlRequest(proxy.port, path, { host: 'canvas.test:34316' });
 
   // With no owner canvas an unaddressed request still gets the explained
@@ -370,17 +369,20 @@ test('an endpoint whose owner has no canvas still explains itself to a browser',
     'an unknown short code with no owner canvas falls back to the explained page');
 
   // A registered guest keeps its documented redirect and forwards normally.
-  const shorts = await lan(`/s/${shortCode}`);
+  const shorts = await lan(`/s/${guestCode}`);
   assert.equal(shorts.status, 302);
   assert.equal(shorts.headers.location, `${publicOrigin}/${guestToken}/?v=2`);
   assert.equal((await lan(`/${guestToken}/?v=2`)).status, 200);
 
   // Once the owner owns a canvas, the same requests answer as documented.
-  proxy.setTarget({ origin, token: canvasToken, url: `${origin}/${canvasToken}/d/demo/?view=1` });
-  const hosted = await lan(`/s/${shortCode}`);
+  const ownCode = 'AbCdEfGhIjKlMnOp';
+  proxy.setTarget({ origin, token: canvasToken, url: `${origin}/${canvasToken}/d/demo/?view=1` }, ownCode);
+  const hosted = await lan(`/s/${ownCode}`);
   assert.equal(hosted.status, 302);
   assert.equal(hosted.headers.location, `${publicOrigin}/abcdefghijklmnop/d/demo/?view=1`,
-    'the single short code still follows the newest registration');
+    "the owner's code points at the owner's canvas");
+  assert.equal((await lan(`/s/${guestCode}`)).headers.location, `${publicOrigin}/${guestToken}/?v=2`,
+    'a guest keeps its own code alongside the owner');
   assert.equal((await lan('/unknownunknown123456/')).status, 404);
   assert.equal((await lan(`/${canvasToken}/d/demo/?view=1`)).status, 200,
     "the owner's own canvas forwards through its own slot");
@@ -435,7 +437,9 @@ test('a registration answer is minted by the owner, never copied from the caller
   assert.equal(payload.token, canvasToken, 'the token is derived from the validated URL');
   assert.equal(payload.lanUrl, `${publicOrigin}/abcdefghijklmnop/d/demo/?view=1`,
     'the LAN URL is built from the registered path');
-  assert.equal(payload.shortUrl, `${publicOrigin}/s/${shortCode}`, 'the caller never supplies the short code');
+  assert.match(payload.shortUrl, new RegExp(`^${publicOrigin}/s/[0-9a-f]{16}$`),
+    'the caller never supplies the short code');
+  assert.notEqual(payload.shortUrl.split('/s/')[1], 'ForgedCode12345', 'a forged code is never adopted');
   assert.equal(admissions.length, 1);
   assert.equal(admissions[0].token, canvasToken);
   assert.equal(admissions[0].canvasId, payload.canvasId, 'the admitted entry is the minted one');
