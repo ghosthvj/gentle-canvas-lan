@@ -221,13 +221,18 @@ export function createControlPlane({
     // flow through the same validation as a completed request; a connection
     // reset mid-body still marks the request rejected, so a dead client never
     // mutates the registry.
-    await new Promise(resolve => {
-      req.on('end', resolve);
-      req.on('error', resolve);
-      req.on('close', resolve);
+    // Only a body that arrived in full may be admitted. A request that aborted,
+    // timed out, or closed short of its declared length is dropped: an
+    // authenticated caller must not be able to park a live registration by
+    // sending valid JSON and then dying before the rest of it.
+    const complete = await new Promise(resolve => {
+      req.on('end', () => resolve(true));
+      req.on('error', () => resolve(false));
+      req.on('close', () => resolve(false));
       req.resume();
     });
-    if (rejected) return;
+    if (!complete || rejected) return;
+    if (Number.isInteger(declared) && received !== declared) return;
     let payload;
     try {
       payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -291,6 +296,20 @@ export function createControlPlane({
   };
 }
 
+
+// A link from the owner is only usable when it parses as an absolute http(s) URL
+// with no embedded credentials, fragment or query surprises.
+function linkUrl(value) {
+  if (typeof value !== 'string') return null;
+  let parsed;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  // The canvas link legitimately carries the design query; credentials and a
+  // fragment never belong in an advertised link.
+  if (parsed.username || parsed.password || parsed.hash) return null;
+  return parsed;
+}
+
 /**
  * Client side of the control plane: ask the recorded owner to host a canvas.
  * The answer is validated so a malformed owner response never becomes a link.
@@ -310,10 +329,16 @@ export async function registerCanvas(record, url, instanceId, { fetchImpl = fetc
   const body = await response.json().catch(() => null);
   const token = new URL(url).pathname.split('/')[1];
   if (!body || body.token !== token || typeof body.canvasId !== 'string' ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.canvasId) ||
-      typeof body.lanUrl !== 'string' || typeof body.shortUrl !== 'string') {
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.canvasId)) {
     throw new Error('Control registration was malformed.');
   }
+  // The links we advertise come from the owner, so they are validated like any
+  // other untrusted input: same origin, and the paths that URL is supposed to have.
+  const lan = linkUrl(body.lanUrl);
+  const short = linkUrl(body.shortUrl);
+  if (!lan || !short || lan.origin !== short.origin) throw new Error('Control registration was malformed.');
+  if (!lan.pathname.startsWith(`/${token}/`)) throw new Error('Control registration was malformed.');
+  if (!/^\/s\/[A-Za-z0-9_-]{16,128}$/.test(short.pathname)) throw new Error('Control registration was malformed.');
   return { canvasId: body.canvasId, token: body.token, lanUrl: body.lanUrl, shortUrl: body.shortUrl };
 }
 
