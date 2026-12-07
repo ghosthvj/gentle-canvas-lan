@@ -13,6 +13,8 @@ validates both.
 | `GENTLE_CANVAS_LAN_PUBLIC_ORIGIN` | no | Exact `http(s)://host[:port]` origin used in links, for a reverse proxy that terminates TLS. |
 | `GENTLE_CANVAS_LAN_MAX_BODY_BYTES` | no | Cap on request bodies forwarded upstream. Defaults to `52428800` (50 MB). |
 | `GENTLE_CANVAS_LAN_MAX_CONNECTIONS` | no | Cap on concurrent client sockets. Defaults to `64`. |
+| `GENTLE_CANVAS_LAN_LEASE_TTL_MS` | no | Lifetime of an attached session's registration without renewal. Defaults to `30000`. |
+| `GENTLE_CANVAS_LAN_LEASE_RENEW_MS` | no | How often an attached session renews its lease, clamped below the TTL. Defaults to `10000`. |
 
 Hostnames, wildcard or unspecified addresses (`0.0.0.0`, `::`), multicast addresses
 and scoped IPv6 literals are rejected; loopback is allowed for tests or a reverse
@@ -83,6 +85,27 @@ rejected before URL normalization can hide them.
 `createCanvasRegistry()` holds one frozen descriptor in memory: `register(url)`
 validates before replacing the previous value, `clear()` is repeatable, and `current`
 is read-only or `null`. Targets are never discovered from client requests.
+
+## Concurrent sessions
+
+The endpoint is a per-machine singleton, and the state that decides who serves it is a
+record the owning process publishes beside its settings (`lan-proxy.json`, `0600`,
+written atomically):
+
+- **Owner** — the first session to bind the configured address. It serves the data
+  plane and a **loopback-only control plane**, and publishes the record.
+- **Client** — a later session that finds a live, answering owner. It registers its
+  canvas with that owner and keeps the registration alive with a lease, so its link is
+  served through the owner's listener. It owns no listener of its own.
+
+A registration is a lease, not a fact: it expires unless renewed, which is how a
+session that exits without unregistering stops being forwarded to. The owner's own
+canvas is not leased and never expires.
+
+A client cannot change the configured endpoint with `/canvas-lan:setup`; the setting
+belongs to the owning process. A stale record — one whose process is gone or whose
+control plane does not answer — is never treated as a live owner, and the port is never
+stolen and no process is ever killed.
 
 ## Limits
 

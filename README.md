@@ -11,9 +11,10 @@ No tunnels, no Tailscale, one stable address.
 ## What it does
 
 - Keeps **one fixed LAN address** for a canvas whose real port and token change every time you reopen it.
-- Shows a **short, stable link** (`http://LAN_IP:PORT/s/<16-hex>`) in the sidebar card that redirects to the current canvas. The full tokenized URL is still printed by `/canvas-lan:status` and in tool output.
+- Shares that address between **concurrent Pi sessions**. The first session owns the listener and the other sessions attach to it, so a second design stays reachable instead of failing to bind.
+- Gives **every live canvas its own short link** (`http://LAN_IP:PORT/s/<16-hex>`) in the sidebar card, and lists what is live at `http://LAN_IP:PORT/`. A link is stable while that canvas is registered and disappears with it, so two sessions never fight over one link. The full tokenized URL is still printed by `/canvas-lan:status` and in tool output.
 - Proxies the canvas over the LAN with guarded upstream forwarding: exact Host/Origin rules, token paths, SSE streaming, and no forwarded-header trust.
-- **Never advertises a dead link.** The registration is probed before a link is shown; a canvas that stopped answering is revoked.
+- **Never advertises a dead link.** The registration is probed before a link is shown, and an attached registration is held by a lease that lapses if its session stops renewing; either way a canvas that stopped answering is revoked.
 - **Explains an empty port.** With nothing live, a request shows a short page saying the canvas is not running instead of a bare `Bad Gateway`.
 
 ## Requirements
@@ -53,6 +54,8 @@ It writes `~/.config/gentle-canvas-lan/config.json` (mode `0600`, atomic replace
 | Public origin | `GENTLE_CANVAS_LAN_PUBLIC_ORIGIN` | Optional exact `http(s)://host[:port]` origin when a reverse proxy terminates TLS. |
 | Max body size | `GENTLE_CANVAS_LAN_MAX_BODY_BYTES` | Optional cap in bytes for request bodies forwarded to the canvas. Defaults to `52428800` (50 MB). |
 | Max connections | `GENTLE_CANVAS_LAN_MAX_CONNECTIONS` | Optional cap on concurrent client connections. Defaults to `64`. |
+| Lease TTL | `GENTLE_CANVAS_LAN_LEASE_TTL_MS` | How long an attached session's registration survives without a renewal, in milliseconds. Defaults to `30000`. |
+| Lease renewal | `GENTLE_CANVAS_LAN_LEASE_RENEW_MS` | How often an attached session renews its lease. Clamped below the TTL. Defaults to `10000`. |
 
 Environment variables win per key over saved values.
 
@@ -77,13 +80,17 @@ In the TUI, command results and errors stay in the transcript instead of the one
 - **The card disappeared after `/reload`.** Reopen the design in Pi and use the new LAN link. `/canvas-lan:start` starts the proxy, not the design canvas.
 - **The browser shows "Gentle Design canvas is not running".** The port is still reserved but the local canvas stopped. Open a design in Gentle Shell and reload the page.
 - **No card, and `status` says the proxy is running with no URL.** There is no live canvas registration yet; opening a design registers it and starts the listener.
-- **Port already in use.** Pick another port in `/canvas-lan:setup`; a conflict is reported without killing the other process.
+- **Port already in use.** The endpoint belongs to whichever Pi process bound it first. `/canvas-lan:status` says whether this session is the owner or a client of another Pi process, and a client's canvas is served through the owner. To change the port, run `/canvas-lan:setup` in the owning session; a client refuses, because changing it there would not move the endpoint. A conflict with a program that is not Pi is reported with its code and address, and never kills the other process.
+- **`status` warns the ownership record could not be written.** The session still serves its own canvas, but other sessions cannot discover it to attach. The record lives beside the settings file, so check that the configuration directory is writable.
 
 ## Security
 
 Traffic is plain HTTP and there is no authentication. Tokenized URLs and the short link are **capabilities**: anyone on your network who has one can view the canvas and send comments to the agent. Use it only on a trusted network, never forward the port to the internet, and stop the listener when you are done.
 
 ## Docs
+
+- [`docs/multi-session.md`](docs/multi-session.md) — how two sessions share one endpoint.
+
 
 [Configuration](docs/configuration.md) · [Public origin trust](docs/public-origin.md) · [Proxy](docs/proxy.md) · [Controller](docs/controller.md) · [Sidebar adapter](docs/sidebar-adapter.md) · [Card](docs/lan-panel.md) · [Changelog](CHANGELOG.md)
 
