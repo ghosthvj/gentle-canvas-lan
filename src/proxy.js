@@ -115,7 +115,8 @@ const indexPage = ({ publicOrigin, count, body }) => `<!doctype html>
 </html>
 `;
 
-function validateTarget(target) {  if (target === null) return null;
+function validateTarget(target) {
+  if (target === null) return null;
   // URL.origin omits :80, so canonical loopback HTTP denotes that explicit default.
   const match = typeof target?.origin === 'string' && /^http:\/\/127\.0\.0\.1(?::([0-9]+))?$/.exec(target.origin);
   if (!match || Number(match[1] ?? 80) < 1 || Number(match[1] ?? 80) > 65535 ||
@@ -187,7 +188,6 @@ export function createCanvasProxy({ host, port, publicOrigin, maxBodyBytes = 50 
   // owner's own entry stays in `target` and guests never displace it: a binding
   // with a taken token is refused, not replaced.
   const guests = new Map();
-  let registrations = 0;
   // Age and slug are index-only presentation; the forwarding path never reads them.
   const describeAge = at => {
     const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
@@ -403,7 +403,7 @@ export function createCanvasProxy({ host, port, publicOrigin, maxBodyBytes = 50 
           validated.token === target.token && validated.path === target.path &&
           target.code === validCode) return;
       const previous = target;
-      target = validated && { ...validated, ...(validCode ? { code: validCode } : {}), seq: ++registrations, at: Date.now() };
+      target = validated && { ...validated, ...(validCode ? { code: validCode } : {}), at: Date.now() };
       // Rotation retires the streams of the entry it replaced, not the others.
       if (previous) cancelActive(previous);
     },
@@ -420,7 +420,7 @@ export function createCanvasProxy({ host, port, publicOrigin, maxBodyBytes = 50 
       // refused upstream, so control-plane callers must not admit it here.
       if (target && safeEqual(target.token, validated.token)) throw new Error('Canvas target is owned');
       if (guests.has(validated.token)) throw new Error('Canvas target is registered');
-      const stored = Object.freeze({ ...validated, code: validateCode(entry.code), canvasId: entry.canvasId, instanceId: entry.instanceId, seq: ++registrations, at: Date.now() });
+      const stored = Object.freeze({ ...validated, code: validateCode(entry.code), canvasId: entry.canvasId, instanceId: entry.instanceId, at: Date.now() });
       guests.set(stored.token, stored);
       return stored;
     },

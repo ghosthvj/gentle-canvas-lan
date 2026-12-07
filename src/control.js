@@ -55,7 +55,8 @@ export function createControlPlane({
 
   // The book is the single registry of guest canvases; the proxy holds the very
   // same entry objects via `admit`, so forwarding and bookkeeping cannot drift.
-  const book = new Map();  const register = (url, instance) => {
+  const book = new Map();
+  const register = (url, instance) => {
     if (typeof url !== 'string' || typeof instance !== 'string' || !INSTANCE_ID_PATTERN.test(instance)) {
       throw new RegistrationError(400);
     }

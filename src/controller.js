@@ -92,8 +92,8 @@ export function createController({ config, createProxy = createCanvasProxy, prob
     };
   };
   // The owner admits a registration as a lease, so the client has to keep it
-  // alive. A failed renewal means the owner is gone; re-resolution belongs to the
-  // next slice, so the timer stops instead of hammering a dead port.
+  // alive. A failed renewal means the owner is gone: after two misses the dead
+  // registration is dropped and the session tries to take the endpoint over.
   const stopLease = () => {
     if (lease) { clearInterval(lease); lease = null; }
   };
