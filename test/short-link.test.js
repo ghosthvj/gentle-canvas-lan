@@ -82,8 +82,12 @@ test('short code is a stable session capability that redirects without reaching 
   const beforeRotation = seen.length;
   const second = await c.openCanvas(`http://127.0.0.1:${upstreamPort}/${rotated}/d/demo/`);
   assert.equal(second.port, first.port, 'listener stays fixed');
-  assert.equal(second.shortUrl, first.shortUrl, 'short capability survives rotation');
-  assert.equal((await get(first.port, shortPath)).location, `${publicOrigin}/${rotated}/d/demo/`);
+  assert.notEqual(second.shortUrl, first.shortUrl, 'a new registration mints its own code');
+  const secondShort = second.shortUrl.replace(publicOrigin, '');
+  assert.equal((await get(first.port, secondShort)).location, `${publicOrigin}/${rotated}/d/demo/`,
+    'the new code redirects to the canvas it was minted for');
+  assert.equal((await get(first.port, shortPath)).status, 404,
+    'the code of the replaced registration stops resolving');
   assert.equal((await get(first.port, `/${token}/d/demo/`)).status, 404, 'old token revoked');
   assert.equal(seen.length, beforeRotation, 'rotation redirect did not hit upstream');
 });

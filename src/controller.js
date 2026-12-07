@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createCanvasRegistry } from './config.js';
 import { createCanvasProxy } from './proxy.js';
-import { createControlPlane, registerCanvas, unregisterCanvas } from './control.js';
+import { createControlPlane, registerCanvas, renewCanvas, unregisterCanvas } from './control.js';
 import {
   defaultDiscoveryPath, EndpointBusyError, isProcessAlive, probeOwner,
   readDiscovery, removeDiscovery, writeDiscovery,
@@ -30,10 +30,10 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   discoveryPath = defaultDiscoveryPath(), isAlive = isProcessAlive, probeRecord = probeOwner,
   fetchImpl = fetch, createControl = createControlPlane, maxRegistrations }) {
   const registry = createCanvasRegistry();
-  // Stable short capability for the card: fits one terminal line and redirects
-  // to whichever canvas is currently registered.
-  // Hex avoids trailing '-'/'_' ambiguity in the narrow card while keeping 64 bits.
-  const shortCode = randomBytes(8).toString('hex');
+  // Short capability for the canvas this session registers. It is re-minted on
+  // every registration, so a rotated canvas gets its own link instead of
+  // inheriting one that pointed at the canvas it replaced.
+  let shortCode = randomBytes(8).toString('hex');
   // Per-process identity: the record an owner publishes and the identity a
   // client presents to the owner's control plane are the same session marker.
   const instanceId = randomBytes(12).toString('base64url');
@@ -43,6 +43,7 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   let proxy = null;
   let control = null;
   let client = null;
+  let lease = null;
   let owning = false;
   let enabled = true;
   let disposed = false;
@@ -79,6 +80,24 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       shortUrl: owning && current ? `${config.publicOrigin}/s/${shortCode}` : null,
     };
   };
+  // The owner admits a registration as a lease, so the client has to keep it
+  // alive. A failed renewal means the owner is gone; re-resolution belongs to the
+  // next slice, so the timer stops instead of hammering a dead port.
+  const stopLease = () => {
+    if (lease) { clearInterval(lease); lease = null; }
+  };
+  const startLease = attached => {
+    stopLease();
+    if (!attached?.canvasId || !attached.record) return;
+    const ttl = config.leaseTtlMs ?? 30000;
+    const every = Math.max(25, Math.min(config.leaseRenewMs ?? 10000, Math.floor(ttl / 2)));
+    lease = setInterval(() => {
+      void renewCanvas(attached.record, attached.canvasId, instanceId, { fetchImpl })
+        .then(ok => { if (!ok) stopLease(); })
+        .catch(stopLease);
+    }, every);
+    lease.unref?.();
+  };
   // Client detach is best-effort: an owner that already lost this session must
   // not fail the caller's stop, and the lease reaper (next slice) covers the
   // silent-death case anyway. Record removal gets the same tolerance: a
@@ -88,6 +107,7 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   // attempted, so no earlier failure can strand a listener, a record or a
   // registration past the caller's stop.
   const closeAll = async () => {
+    stopLease();
     const attached = client;
     client = null;
     if (attached?.canvasId) {
@@ -137,6 +157,7 @@ export function createController({ config, createProxy = createCanvasProxy, prob
         ...(answer ?? { canvasId: null, lanUrl: null, shortUrl: null }),
         registeredUrl: current?.url ?? null,
       };
+      startLease(client);
       return true;
     } catch {
       client = null;
@@ -149,8 +170,9 @@ export function createController({ config, createProxy = createCanvasProxy, prob
     let nextControl = null;
     try {
       nextControl = createControl({
-        secret, instanceId, shortCode, publicOrigin: config.publicOrigin,
+        secret, instanceId, publicOrigin: config.publicOrigin,
         ...(maxRegistrations !== undefined ? { maxRegistrations } : {}),
+        ...(config.leaseTtlMs !== undefined ? { leaseTtlMs: config.leaseTtlMs } : {}),
         admit: entry => { bound.addGuest(entry); },
         release: entry => { bound.removeGuest(entry.token); },
         taken: token => bound.hasTarget(token),
@@ -200,12 +222,13 @@ export function createController({ config, createProxy = createCanvasProxy, prob
           return status();
         }
         client = { ...client, ...answer, registeredUrl: current.url };
+        startLease(client);
       }
       return status();
     }
     if (owning && proxy) return status();
-    const next = createProxy({ ...config, shortCode });
-    next.setTarget(registry.current);
+    const next = createProxy({ ...config });
+    next.setTarget(registry.current, shortCode);
     proxy = next;
     try {
       await next.start();
@@ -257,7 +280,8 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       if (disposed) return status();
       const target = registry.register(url);
       if (enable) enabled = true;
-      proxy?.setTarget(target);
+      shortCode = randomBytes(8).toString('hex');
+      proxy?.setTarget(target, shortCode);
       return enabled ? ensure(generation) : status();
     },
     async checkCanvas() {

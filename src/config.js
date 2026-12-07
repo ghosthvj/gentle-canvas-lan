@@ -81,10 +81,16 @@ export function readConfig(env = process.env) {
     ? undefined : parseMaxBody(env.GENTLE_CANVAS_LAN_MAX_BODY_BYTES, 'MAX BODY BYTES');
   const maxConnections = env.GENTLE_CANVAS_LAN_MAX_CONNECTIONS === undefined
     ? undefined : parseMaxBody(env.GENTLE_CANVAS_LAN_MAX_CONNECTIONS, 'MAX CONNECTIONS');
+  const leaseTtlMs = env.GENTLE_CANVAS_LAN_LEASE_TTL_MS === undefined
+    ? undefined : parseMaxBody(env.GENTLE_CANVAS_LAN_LEASE_TTL_MS, 'LEASE TTL MS');
+  const leaseRenewMs = env.GENTLE_CANVAS_LAN_LEASE_RENEW_MS === undefined
+    ? undefined : parseMaxBody(env.GENTLE_CANVAS_LAN_LEASE_RENEW_MS, 'LEASE RENEW MS');
   return Object.freeze({
     host, port, publicOrigin,
     ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}),
     ...(maxConnections !== undefined ? { maxConnections } : {}),
+    ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
+    ...(leaseRenewMs !== undefined ? { leaseRenewMs } : {}),
   });
 }
 

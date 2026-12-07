@@ -110,7 +110,7 @@ test('guards reject hosts, origins and raw path tricks without upstream effects'
   for (const path of [
     '/wrongtokenabcdef/', `http://${host}/${token}/`, `/%61${token.slice(1)}/`,
     `/${token}extra/`, `/${token}/../other`, `/${token}/%2e%2e/other`,
-    `/${token}\\other`, `/${token}/%5cother`, `/${token}/./files/a`, '/',
+    `/${token}\\other`, `/${token}/%5cother`, `/${token}/./files/a`,
     `/${token}/%252e%252e/other`, `/%25${token.slice(1)}/`,
   ]) await rejected(f, path, {}, 404);
   for (const origin of ['https://evil.test', `${publicOrigin}/`, 'null']) {
@@ -308,39 +308,70 @@ test('target validation preserves registration; rotation closes streams and reje
   assert.equal(changed.body, 'new upstream');
 });
 
-test('stable short capability redirects to the current canvas and never upstreams', async t => {
+test('each registration keeps its own short code and never upstreams', async t => {
   const f = await fixture(t);
   const shortCode = 'AbCdEfGhIjKlMnOp';
-  const proxy = createCanvasProxy({ host: '127.0.0.1', port: 0, publicOrigin, shortCode });
+  const proxy = createCanvasProxy({ host: '127.0.0.1', port: 0, publicOrigin });
   await proxy.start();
   t.after(() => proxy.stop());
-  assert.equal((await new Promise((resolve, reject) => {
-    http.get({ host: '127.0.0.1', port: proxy.port, path: `/s/${shortCode}`,
-      headers: { host } }, res => { res.resume(); resolve({ status: res.statusCode, location: res.headers.location }); })
-      .on('error', reject);
-  })).status, 502);
-  proxy.setTarget({ origin: f.origin, token, url: `${f.origin}/${token}/d/demo/?view=2` });
-  const before = f.seen.length;
-  const redirected = await new Promise((resolve, reject) => {
-    http.get({ host: '127.0.0.1', port: proxy.port, path: `/s/${shortCode}`,
-      headers: { host } }, res => { res.resume(); resolve({ status: res.statusCode, location: res.headers.location }); })
-      .on('error', reject);
-  });
-  assert.deepEqual(redirected, { status: 302, location: `${publicOrigin}/${token}/d/demo/?view=2` });
-  assert.equal(f.seen.length, before);
   const get = path => new Promise((resolve, reject) => {
     http.get({ host: '127.0.0.1', port: proxy.port, path, headers: { host } }, res => {
       res.resume();
       resolve({ status: res.statusCode, location: res.headers.location });
     }).on('error', reject);
   });
+  assert.equal((await get(`/s/${shortCode}`)).status, 502, 'with no canvas the code answers the explained page');
+  proxy.setTarget({ origin: f.origin, token, url: `${f.origin}/${token}/d/demo/?view=2` }, shortCode);
+  const before = f.seen.length;
+  assert.deepEqual(await get(`/s/${shortCode}`),
+    { status: 302, location: `${publicOrigin}/${token}/d/demo/?view=2` });
+  assert.equal(f.seen.length, before, 'the redirect never reaches upstream');
   assert.equal((await get('/s/wrongwrongwrong')).status, 404);
   assert.equal((await get(`/s/${shortCode}X`)).status, 404, 'prefix-extended code must not redirect');
   assert.equal((await get(`/s/${shortCode.slice(0, -1)}`)).status, 404, 'truncated code must not redirect');
   assert.equal((await get(`/s/${shortCode}/extra`)).status, 404, 'code with suffix path must not redirect');
-  proxy.setTarget({ origin: f.origin, token });
-  assert.equal((await get(`/s/${shortCode}`)).status, 404, 'target without a public path cannot redirect');
+
+  // A new registration gets a new code: the replaced one stops resolving, so a
+  // card never advertises a link that follows someone else's canvas.
+  const rotated = 'QqWwEeRrTtYyUuIi';
+  proxy.setTarget({ origin: f.origin, token, url: `${f.origin}/${token}/d/demo/?view=3` }, rotated);
+  assert.equal((await get(`/s/${shortCode}`)).status, 404, 'a replaced registration loses its code');
+  assert.deepEqual(await get(`/s/${rotated}`),
+    { status: 302, location: `${publicOrigin}/${token}/d/demo/?view=3` });
+  proxy.setTarget({ origin: f.origin, token }, rotated);
+  assert.equal((await get(`/s/${rotated}`)).status, 404, 'target without a public path cannot redirect');
   await proxy.stop();
+});
+
+test('the index lists live canvases as plain text and never redirects', async t => {
+  const f = await fixture(t);
+  const own = 'AbCdEfGhIjKlMnOp';
+  f.proxy.setTarget({ origin: f.origin, token, url: `${f.origin}/${token}/d/own-canvas/?view=1` }, own);
+  const guestCode = 'GvstAbCdEfGhIjKl';
+  const guestToken = 'g'.repeat(16);
+  f.proxy.addGuest({
+    canvasId: '11111111-1111-1111-1111-111111111111', instanceId: 'instance-bbbbbbbb',
+    code: guestCode, origin: f.origin, token: guestToken,
+    url: `${f.origin}/${guestToken}/d/guest-canvas/?v=2`,
+  });
+  const index = await f.request('/', {});
+  assert.equal(index.status, 200);
+  assert.match(index.headers['content-type'], /^text\/plain/);
+  assert.equal(index.headers['cache-control'], 'no-store');
+  assert.equal(index.headers.location, undefined, 'the index never redirects');
+  assert.match(index.body, /own-canvas - \d+s - https:\/\/canvas\.example\.test\/s\/AbCdEfGhIjKlMnOp/);
+  assert.match(index.body, /guest-canvas - \d+s - https:\/\/canvas\.example\.test\/s\/GvstAbCdEfGhIjKl/);
+  assert.doesNotMatch(index.body, new RegExp(token), 'the index never exposes the upstream token');
+  assert.equal(f.seen.length, 0, 'the index never reaches upstream');
+  assert.equal((await f.request('/', { method: 'POST' })).status, 404, 'only GET shows the index');
+  assert.equal((await f.request('/', { headers: { host: 'evil.test' } })).status, 421);
+  assert.match((await f.request('/', {})).body, /no canvas is registered|own-canvas/i);
+  await f.proxy.setTarget(null);
+  assert.match((await f.request('/', {})).body, /guest-canvas/, 'a guest outlives the owner canvas');
+  f.proxy.removeGuest(guestToken);
+  const empty = await f.request('/', {});
+  assert.equal(empty.status, 200);
+  assert.match(empty.body, /No canvas is registered on this endpoint/);
 });
 
 test('missing/unreachable target, bounded headers and aborted response are contained', { timeout: 12000 }, async t => {
@@ -383,15 +414,16 @@ test('guest targets share the listener without displacing the owner canvas', asy
   t.after(() => close(upstream));
   const origin = `http://127.0.0.1:${upstreamPort}`;
   const shortCode = 'ShGtAbCdEfGhIjKl';
-  const proxy = createCanvasProxy({ host: '127.0.0.1', port: 0, publicOrigin, shortCode });
+  const guestCode = 'GuStAbCdEfGhIjKl';
+  const proxy = createCanvasProxy({ host: '127.0.0.1', port: 0, publicOrigin });
   await proxy.start();
   t.after(() => proxy.stop());
   const url = path => `${origin}${path}`;
-  proxy.setTarget({ origin, token, url: url(`/${token}/d/demo/?view=1`) });
+  proxy.setTarget({ origin, token, url: url(`/${token}/d/demo/?view=1`) }, shortCode);
   const registered = 'GvstAbCdEfGhIjKl';
   const entry = proxy.addGuest({
     canvasId: '11111111-1111-1111-1111-111111111111', instanceId: 'instance-bbbbbbbb',
-    origin, token: registered, url: url(`/${registered}/d/demo/?v=2`),
+    code: guestCode, origin, token: registered, url: url(`/${registered}/d/demo/?v=2`),
   });
   assert.equal(entry.token, registered);
   const request = (path, headers = {}) => new Promise((resolve, reject) => {
@@ -422,16 +454,22 @@ test('guest targets share the listener without displacing the owner canvas', asy
   assert.equal(proxy.hasTarget('unknownunknown'), false);
 
   assert.deepEqual(
-    { status: (await request(`/s/${shortCode}`)).status, location: (await request(`/s/${shortCode}`)).headers.location },
+    { status: (await request(`/s/${guestCode}`)).status, location: (await request(`/s/${guestCode}`)).headers.location },
     { status: 302, location: `${publicOrigin}/${registered}/d/demo/?v=2` },
-    'the short code follows the newest registration',
+    "the guest code resolves to the guest's own canvas",
   );
-  assert.equal(proxy.removeGuest(registered), true);
-  assert.equal(await request(`/${registered}/`).then(r => r.status), 404, 'the guest exits the registry');
   assert.deepEqual(
     { status: (await request(`/s/${shortCode}`)).status, location: (await request(`/s/${shortCode}`)).headers.location },
     { status: 302, location: `${publicOrigin}/${token}/d/demo/?view=1` },
-    'the short code falls back to the remaining newest canvas',
+    "the owner's code keeps pointing at the owner's canvas",
+  );
+  assert.equal(proxy.removeGuest(registered), true);
+  assert.equal(await request(`/${registered}/`).then(r => r.status), 404, 'the guest exits the registry');
+  assert.equal((await request(`/s/${guestCode}`)).status, 404, 'a removed guest loses its code');
+  assert.deepEqual(
+    { status: (await request(`/s/${shortCode}`)).status, location: (await request(`/s/${shortCode}`)).headers.location },
+    { status: 302, location: `${publicOrigin}/${token}/d/demo/?view=1` },
+    "removing a guest never disturbs the owner's code",
   );
   assert.equal(proxy.removeGuest(registered), false, 'second removal is a no-op');
 });
