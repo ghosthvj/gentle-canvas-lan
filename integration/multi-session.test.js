@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createController } from '../src/controller.js';
@@ -143,8 +143,12 @@ test('a dead owner record is never mistaken for a live one', { timeout: 20000 },
       if (buffer.includes('\n')) { clearTimeout(timer); resolve(); }
     });
   });
-  child.kill('SIGTERM');
+  // SIGKILL: the owner gets no chance to withdraw its record, which is exactly
+  // the stale state a crashed process leaves behind.
+  child.kill('SIGKILL');
   await once(child, 'exit');
+  const stale = JSON.parse(await readFile(discoveryPath, 'utf8'));
+  assert.equal(stale.pid, child.pid, 'the record outlives an owner that was killed');
 
   // The owner is gone but its record is still on disk. A new session must take the
   // endpoint over rather than trust a stale identity.

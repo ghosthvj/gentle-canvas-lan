@@ -485,3 +485,49 @@ test('renewal is refused for a canvas the book does not know', async t => {
   });
   assert.equal(unauthenticated.status, 403, 'the secret still gates renewal');
 });
+
+test('an expired lease is revoked at its deadline and cannot be renewed back', async t => {
+  const { p, releases } = await plane(t, { leaseTtlMs: 80 });
+  const registered = await controlRequest(p.port, '/register', {
+    auth: secret, method: 'POST', body: JSON.stringify({ url: canvasUrl, instanceId }),
+  });
+  const { canvasId } = JSON.parse(registered.text);
+  assert.equal(p.entries().length, 1);
+
+  // No sweep window: the deadline itself revokes.
+  await new Promise(resolve => setTimeout(resolve, 130));
+  assert.equal(p.entries().length, 0, 'expiry revokes without waiting for a sweep');
+  assert.deepEqual(releases, [canvasToken]);
+
+  const late = await controlRequest(p.port, '/renew', {
+    auth: secret, method: 'POST', body: JSON.stringify({ canvasId, instanceId }),
+  });
+  assert.equal(late.status, 404, 'a revoked registration is never resurrected');
+  assert.equal(p.entries().length, 0);
+});
+
+test('registerCanvas refuses a forged or cross-origin answer', async t => {
+  const forged = [
+    ['another origin', { lanUrl: 'http://evil.test/abcdefghijklmnop/d/demo/?view=1', shortUrl: `${publicOrigin}/s/0123456789abcdef` }],
+    ['a foreign token path', { lanUrl: `${publicOrigin}/other/abcdefghijklmnop/?view=1`, shortUrl: `${publicOrigin}/s/0123456789abcdef` }],
+    ['a non-code short path', { lanUrl: `${publicOrigin}/abcdefghijklmnop/d/demo/?view=1`, shortUrl: `${publicOrigin}/short/0123456789abcdef` }],
+    ['embedded credentials', { lanUrl: 'http://user:pw@127.0.0.1:34316/abcdefghijklmnop/d/demo/', shortUrl: `${publicOrigin}/s/0123456789abcdef` }],
+    ['a fragment', { lanUrl: `${publicOrigin}/abcdefghijklmnop/d/demo/#x`, shortUrl: `${publicOrigin}/s/0123456789abcdef` }],
+  ];
+  for (const [label, body] of forged) {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        canvasId: '11111111-1111-1111-1111-111111111111', token: canvasToken, ...body,
+      }));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    await assert.rejects(
+      registerCanvas({ controlPort: server.address().port, secret }, canvasUrl, instanceId),
+      /Control registration was malformed/,
+      `${label} must never become a link`,
+    );
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  }
+});

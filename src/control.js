@@ -93,6 +93,7 @@ export function createControlPlane({
     }
     admit(entry);
     book.set(entry.token, entry);
+    armExpiry(entry);
     return entry;
   };
   const unregister = (canvasId, instance) => {
@@ -104,23 +105,51 @@ export function createControlPlane({
     release(entry);
     return true;
   };
+  // Expiry is a property of the book, not of a request: a client killed without
+  // unregistering disappears once its lease lapses. Each entry carries its own
+  // expiry timer, so the removal happens at the deadline instead of at the next
+  // sweep, and revocation is immediate rather than "within one interval".
+  const expiry = new Map();
+  const revoke = entry => {
+    const timer = expiry.get(entry.token);
+    if (timer) { clearTimeout(timer); expiry.delete(entry.token); }
+    if (!book.delete(entry.token)) return;
+    release(entry);
+  };
+  const armExpiry = entry => {
+    const timer = expiry.get(entry.token);
+    if (timer) clearTimeout(timer);
+    // The floor only guards a pathological TTL; it is not a correctness bound.
+    const delay = Math.max(0, entry.leaseUntil - Date.now());
+    const handle = setTimeout(() => {
+      const live = book.get(entry.token);
+      if (live && live.leaseUntil <= Date.now()) revoke(live);
+      else if (live) armExpiry(live);
+    }, delay);
+    handle.unref?.();
+    expiry.set(entry.token, handle);
+  };
   const renew = (canvasId, instance) => {
     if (typeof canvasId !== 'string' || typeof instance !== 'string') return false;
     const entry = [...book.values()].find(candidate =>
       candidate.canvasId === canvasId && candidate.instanceId === instance);
-    if (!entry) return false;
-    book.set(entry.token, Object.freeze({ ...entry, leaseUntil: Date.now() + leaseTtlMs }));
+    // An expired lease is not renewable: resurrecting it would keep a dead
+    // registration routable past the contract that just revoked it.
+    if (!entry || entry.leaseUntil <= Date.now()) {
+      if (entry) revoke(entry);
+      return false;
+    }
+    const renewed = Object.freeze({ ...entry, leaseUntil: Date.now() + leaseTtlMs });
+    book.set(renewed.token, renewed);
+    armExpiry(renewed);
     return true;
   };
-  // Expiry is a property of the book, not of a request: a client killed without
-  // unregistering disappears once its lease lapses.
+  // A sweep stays as a net for a lost timer, but correctness no longer depends on it.
   const reap = () => {
     const now = Date.now();
     for (const entry of [...book.values()]) {
-      if (entry.leaseUntil <= now) {
-        book.delete(entry.token);
-        release(entry);
-      }
+      if (entry.leaseUntil <= now) revoke(entry);
+      else armExpiry(entry);
     }
   };
   const reaper = setInterval(reap, Math.min(10000, Math.max(25, Math.floor(leaseTtlMs / 3))));
@@ -287,6 +316,8 @@ export function createControlPlane({
     },
     async stop() {
       clearInterval(reaper);
+      for (const timer of expiry.values()) clearTimeout(timer);
+      expiry.clear();
       clearInterval(sweeper);
       const closed = new Promise(resolve => server.close(resolve));
       for (const socket of sockets) socket.destroy();

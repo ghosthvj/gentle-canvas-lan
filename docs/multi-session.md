@@ -66,6 +66,13 @@ advertising its link and tries to take the endpoint over itself.
 | Owner stopped or shut down | The record is withdrawn, so the next session can become the owner. |
 | Configuration directory not writable | The owner still serves its own canvas, `/canvas-lan:status` warns that the record could not be written, and other sessions cannot attach. |
 
+## Exposure
+
+`GET /` is unauthenticated by design and enumerates every live canvas with its short
+link. Those links are capabilities: whoever can reach the port can see what is running
+and follow a link to it. That is the point on a machine you control, and a reason to
+keep the listener off untrusted networks.
+
 ## What this does not do
 
 No TLS, no remote administration, no sharing across machines, no automatic port
