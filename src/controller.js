@@ -1,7 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { createCanvasRegistry } from './config.js';
-import { defaultDiscoveryPath, EndpointBusyError, isProcessAlive, probeOwner, readDiscovery } from './discovery.js';
 import { createCanvasProxy } from './proxy.js';
+import { createControlPlane, registerCanvas, unregisterCanvas } from './control.js';
+import {
+  defaultDiscoveryPath, EndpointBusyError, isProcessAlive, probeOwner,
+  readDiscovery, removeDiscovery, writeDiscovery,
+} from './discovery.js';
 
 // Any HTTP answer proves the local canvas server is alive; only a refused
 // connection or a timeout means an advertised link would now fail. A dead
@@ -17,16 +21,30 @@ const probeCanvasLiveness = async url => {
   }
 };
 
-/** Session-scoped controller. Stop invalidates starts immediately, before queueing cleanup. */
+/**
+ * Session-scoped controller. A session is either the endpoint's owner or a
+ * client behind a sibling owner; stop invalidates starts immediately, before
+ * queueing cleanup.
+ */
 export function createController({ config, createProxy = createCanvasProxy, probeCanvas = probeCanvasLiveness,
-  discoveryPath = defaultDiscoveryPath(), isAlive = isProcessAlive, probeRecord = probeOwner }) {
+  discoveryPath = defaultDiscoveryPath(), isAlive = isProcessAlive, probeRecord = probeOwner,
+  fetchImpl = fetch, createControl = createControlPlane, maxRegistrations }) {
   const registry = createCanvasRegistry();
   // Stable short capability for the card: fits one terminal line and redirects
   // to whichever canvas is currently registered.
   // Hex avoids trailing '-'/'_' ambiguity in the narrow card while keeping 64 bits.
   const shortCode = randomBytes(8).toString('hex');
+  // Per-process identity: the record an owner publishes and the identity a
+  // client presents to the owner's control plane are the same session marker.
+  const instanceId = randomBytes(12).toString('base64url');
+  // Owner capability: only this process knows the secret it publishes to the
+  // discovery record; the control plane authenticates every route with it.
+  const secret = randomBytes(32).toString('base64url');
   let proxy = null;
-  let running = false;
+  let control = null;
+  let published = false;
+  let client = null;
+  let owning = false;
   let enabled = true;
   let disposed = false;
   let generation = 0;
@@ -40,52 +58,165 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   const status = () => {
     const current = registry.current;
     const local = current && new URL(current.url);
+    if (client) {
+      // A client owns no listener: its LAN link is the owner's answer, built
+      // from what the control plane minted at registration time.
+      return {
+        running: true, enabled: enabled && !disposed,
+        role: 'client',
+        port: null,
+        localUrl: current?.url ?? null,
+        lanUrl: client.lanUrl ?? null,
+        shortUrl: client.shortUrl ?? null,
+      };
+    }
     return {
-      running, enabled: enabled && !disposed,
+      running: owning, enabled: enabled && !disposed,
       // A session either owns the endpoint or has no LAN access of its own.
-      role: running ? 'owner' : null,
-      port: running ? proxy.port : null,
+      role: owning ? 'owner' : null,
+      port: owning ? proxy.port : null,
       localUrl: current?.url ?? null,
-      lanUrl: running && local ? `${config.publicOrigin}${local.pathname}${local.search}` : null,
-      shortUrl: running && current ? `${config.publicOrigin}/s/${shortCode}` : null,
+      lanUrl: owning && local ? `${config.publicOrigin}${local.pathname}${local.search}` : null,
+      shortUrl: owning && current ? `${config.publicOrigin}/s/${shortCode}` : null,
     };
   };
-  const close = async () => {
+  // Client detach is best-effort: an owner that already lost this session must
+  // not fail the caller's stop, and the lease reaper (next slice) covers the
+  // silent-death case anyway.
+  const closeAll = async () => {
+    const attached = client;
+    client = null;
+    if (attached?.canvasId) {
+      await unregisterCanvas(attached.record, attached.canvasId, instanceId, { fetchImpl }).catch(() => {});
+    }
+    const nextControl = control;
+    control = null;
+    if (nextControl) await nextControl.stop();
+    published = false;
+    // Remove only our own record; a newer owner must never lose its file.
+    await removeDiscovery(discoveryPath, instanceId);
     const current = proxy;
     proxy = null;
-    running = false;
+    owning = false;
     if (current) await current.stop();
   };
   // A busy port is not automatically a failure to hide behind a generic message:
   // classify it so the notice can name the endpoint and its owner. Classification
   // is advisory and never replaces the bind error with a guess.
-  const classify = async error => {
-    if (error?.code !== 'EADDRINUSE') return error;
+  const classifyOwner = async () => {
     let owner = null;
     try {
       const record = await readDiscovery(discoveryPath);
       if (record && record.ip === config.host && record.port === config.port) {
         const alive = isAlive(record.pid);
-        owner = { pid: record.pid, alive, answers: alive ? await probeRecord(record) : false };
+        owner = { record, pid: record.pid, alive, answers: alive ? await probeRecord(record) : false };
       }
     } catch { owner = null; }
-    return new EndpointBusyError(config.host, config.port, owner);
+    return owner;
+  };
+  const classify = async error => {
+    if (error?.code !== 'EADDRINUSE') return error;
+    const owner = await classifyOwner();
+    return new EndpointBusyError(config.host, config.port, owner &&
+      { pid: owner.pid, alive: owner.alive, answers: owner.answers });
+  };
+  // A live sibling that answers its control plane takes this session as a
+  // client instead of letting the session die with a busy-port error.
+  const becomeClient = async record => {
+    try {
+      const current = registry.current;
+      const answer = current ? await registerCanvas(record, current.url, instanceId, { fetchImpl }) : null;
+      client = {
+        record,
+        ...(answer ?? { canvasId: null, lanUrl: null, shortUrl: null }),
+        registeredUrl: current?.url ?? null,
+      };
+      return true;
+    } catch {
+      client = null;
+      return false;
+    }
+  };
+  // Publish step by step so a halfway failure never leaves a listener or a
+  // record dangling: control listener first, record second, commit last.
+  const becomeOwner = async bound => {
+    let nextControl = null;
+    try {
+      nextControl = createControl({
+        secret, instanceId, shortCode, publicOrigin: config.publicOrigin,
+        ...(maxRegistrations !== undefined ? { maxRegistrations } : {}),
+        admit: entry => { bound.addGuest(entry); },
+        release: entry => { bound.removeGuest(entry.token); },
+        taken: token => bound.hasTarget(token),
+      });
+      await nextControl.start();
+      try {
+        // Publishing is what turns "another program" into a sibling session:
+        // without the record every real user is refused, so it is always wired.
+        // It is not fatal, though: a configuration directory the session can
+        // serve but not write to (the same tolerance the settings loader
+        // applies) still leaves this session a working LAN endpoint. Sibling
+        // attach then degrades back to the classified busy failure instead of a
+        // half-published identity.
+        await writeDiscovery(discoveryPath, {
+          instanceId, pid: process.pid,
+          ip: config.host, port: bound.port,
+          controlPort: nextControl.port, secret,
+          startedAt: new Date().toISOString(),
+        });
+        control = nextControl;
+        published = true;
+      } catch {
+        await nextControl.stop().catch(() => {});
+      }
+    } catch (error) {
+      if (nextControl) await nextControl.stop().catch(() => {});
+      throw error;
+    }
   };
   const ensure = ticket => enqueue(async () => {
     if (disposed || !enabled || ticket !== generation) return status();
-    if (running) return status();
+    if (client) {
+      // Re-register whenever this session opened a different canvas behind the
+      // same owner; registration is per instance on the owner's book.
+      const current = registry.current;
+      if (current && current.url !== client.registeredUrl) {
+        const answer = await registerCanvas(client.record, current.url, instanceId, { fetchImpl });
+        client = { ...client, ...answer, registeredUrl: current.url };
+      }
+      return status();
+    }
+    if (owning && proxy) return status();
     const next = createProxy({ ...config, shortCode });
     next.setTarget(registry.current);
     proxy = next;
     try {
       await next.start();
       if (disposed || !enabled || ticket !== generation) {
-        await close();
+        await closeAll();
       } else {
-        running = true;
+        await becomeOwner(next);
+        owning = true;
       }
     } catch (error) {
-      await close();
+      if (error?.code === 'EADDRINUSE' && !disposed && enabled && ticket === generation) {
+        // One probe decides both the classification and the attach attempt, so a
+        // dying owner is never asked twice and a live one is never asked at all
+        // beyond its control plane.
+        const owner = await classifyOwner();
+        if (owner?.alive && owner.answers && await becomeClient(owner.record)) {
+          if (disposed || !enabled || ticket !== generation) {
+            await closeAll(); // Unregister before the queued close runs.
+            return status();
+          }
+          return status();
+        }
+        if (disposed || !enabled || ticket !== generation) { await closeAll(); return status(); }
+        await closeAll();
+        throw new EndpointBusyError(config.host, config.port, owner &&
+          { pid: owner.pid, alive: owner.alive, answers: owner.answers });
+      }
+      await closeAll();
       throw await classify(error);
     }
     return status();
@@ -124,7 +255,7 @@ export function createController({ config, createProxy = createCanvasProxy, prob
     stop() {
       enabled = false;
       generation++;
-      return enqueue(async () => { await close(); return status(); });
+      return enqueue(async () => { await closeAll(); return status(); });
     },
     shutdown() {
       disposed = true;
