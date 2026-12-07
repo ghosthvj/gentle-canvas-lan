@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "chosen": "01-console-rows.html",
+  "handoffs": {
+    "01-console-rows.html": {
+      "status": "implemented",
+      "queued": false,
+      "sentAt": "2026-12-07T15:13:35.461Z",
+      "startedAt": "2026-12-07T15:13:47.510Z",
+      "implementedAt": "2026-12-07T15:15:51.612Z",
+      "feature": "odd/tasks/lan-proxy-multi-session.md",
+      "note": "GET / now serves this artboard's layout as server-emitted HTML from src/proxy.js: escaped fields, default-src none policy, count and empty state from the registry.",
+      "previewUrl": "http://127.0.0.1:41999/"
+    }
+  }
+}

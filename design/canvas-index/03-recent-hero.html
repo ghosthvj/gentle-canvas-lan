@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canvas LAN — newest first</title>
+<style>
+  :root {
+    --bg: #0e1014;
+    --panel: #161a21;
+    --line: #242a34;
+    --text: #eceef1;
+    --muted: #98a1b0;
+    --accent: #ffb86b;
+    --accent-ink: #1a1207;
+    --focus: #8ab4ff;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(1100px 480px at 18% -10%, #1b2029 0%, transparent 62%),
+      var(--bg);
+    color: var(--text);
+    font: 16px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; padding: 76px 32px 96px; }
+  .kicker {
+    font-size: 12px; font-weight: 650; letter-spacing: .16em; text-transform: uppercase;
+    color: var(--accent); margin: 0 0 18px;
+  }
+  .hero {
+    display: block;
+    padding: 40px 36px;
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    background: linear-gradient(180deg, #1a1f27 0%, var(--panel) 100%);
+    text-decoration: none;
+    color: inherit;
+    box-shadow: 0 24px 60px -32px rgb(0 0 0 / .9);
+    transition: border-color .14s ease, transform .14s ease;
+  }
+  .hero:hover { border-color: #35404f; transform: translateY(-2px); }
+  .hero:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+  .hero .label { font-size: 12px; color: var(--muted); letter-spacing: .1em; text-transform: uppercase; }
+  .hero h1 {
+    font-size: clamp(26px, 4vw, 40px);
+    line-height: 1.1;
+    letter-spacing: -.025em;
+    margin: 10px 0 22px;
+    font-weight: 660;
+    overflow-wrap: anywhere;
+  }
+  .hero .row { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
+  .cta {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 650;
+    font-size: 15px;
+    padding: 12px 20px;
+    border-radius: 999px;
+  }
+  .hero:hover .cta { gap: 12px; }
+  .hero .age, .hero .code { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .hero .code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  h2 {
+    font-size: 12px; font-weight: 650; letter-spacing: .14em; text-transform: uppercase;
+    color: var(--muted); margin: 52px 0 12px;
+  }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li + li { border-top: 1px solid var(--line); }
+  .also {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 17px 12px; border-radius: 8px;
+    text-decoration: none; color: inherit;
+    transition: background-color .12s ease;
+  }
+  .also:hover { background: var(--panel); }
+  .also:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; background: var(--panel); }
+  .also .name { font-size: 16px; font-weight: 550; overflow-wrap: anywhere; }
+  .also .tail { display: flex; align-items: center; gap: 16px; color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .also .tail .code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .also .tail .go { color: var(--accent); font-weight: 600; }
+  footer { margin-top: 44px; color: var(--muted); font-size: 13px; line-height: 1.7; }
+  footer code { color: var(--text); }
+  .note {
+    margin-top: 36px; padding: 18px 20px;
+    border-left: 3px solid var(--accent);
+    background: #14181e;
+    border-radius: 0 10px 10px 0;
+    color: var(--muted); font-size: 13px;
+  }
+  @media (max-width: 560px) {
+    .wrap { padding: 48px 18px 72px; }
+    .hero { padding: 28px 22px; }
+    .also { flex-direction: column; align-items: flex-start; gap: 6px; padding: 16px 8px; }
+    .also .tail .code { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .hero, .also { transition: none; }
+    .hero:hover { transform: none; }
+  }
+</style>
+<body>
+<main class="wrap">
+  <p class="kicker">Canvas LAN · 2 live</p>
+
+  <a class="hero" href="/s/f8cedd9f8d863858">
+    <span class="label">Newest design</span>
+    <h1>agents-cascada-compacta</h1>
+    <div class="row">
+      <span class="cta">Open canvas <span aria-hidden="true">→</span></span>
+      <span class="age">27s</span>
+      <span class="code">/s/f8cedd9f8d863858</span>
+    </div>
+  </a>
+
+  <h2>Also live</h2>
+  <ul>
+    <li>
+      <a class="also" href="/s/609c61ef4c505d9f">
+        <span class="name">ghosthvj-logo</span>
+        <span class="tail"><span>1m</span><span class="code">/s/609c61ef4c505d9f</span><span class="go">→</span></span>
+      </a>
+    </li>
+    <li>
+      <a class="also" href="/s/1a2b3c4d5e6f7a8b">
+        <span class="name">checkout-payment-sheet</span>
+        <span class="tail"><span>12m</span><span class="code">/s/1a2b3c4d5e6f7a8b</span><span class="go">→</span></span>
+      </a>
+    </li>
+  </ul>
+
+  <p class="note">The hero is the design registered most recently — not necessarily the one you want.</p>
+
+  <footer>
+    Every design keeps its own link. <code>/canvas-lan:status</code> in Pi shows which session owns this endpoint.
+  </footer>
+</main>
+</body>
+</html>

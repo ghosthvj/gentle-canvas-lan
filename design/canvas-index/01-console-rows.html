@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canvas LAN — 2 live canvases</title>
+<style>
+  :root {
+    --bg: #0b0d10;
+    --surface: #121620;
+    --rule: #1f2530;
+    --text: #e6e8ec;
+    --muted: #9aa3b2;
+    --accent: #7dd3a0;
+    --focus: #8ab4ff;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 var(--mono);
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 64px 28px 96px; }
+  .head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 4px; }
+  h1 { font-size: 15px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; margin: 0; }
+  .count { color: var(--accent); font-size: 13px; }
+  .endpoint { color: var(--muted); font-size: 13px; margin: 0 0 40px; }
+  .endpoint code { color: var(--text); }
+  .cols, .row {
+    display: grid;
+    grid-template-columns: 1fr 84px 132px 20px;
+    gap: 16px;
+    align-items: baseline;
+  }
+  .cols {
+    color: var(--muted);
+    font-size: 11px;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+    padding: 0 10px 10px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .cols span:nth-child(2) { text-align: right; }
+  .cols span:nth-child(3) { text-align: right; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li + li { border-top: 1px solid var(--rule); }
+  .row {
+    padding: 16px 10px;
+    text-decoration: none;
+    color: inherit;
+    border-radius: 6px;
+    transition: background-color .12s ease;
+  }
+  .row:hover { background: var(--surface); }
+  .row:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; background: var(--surface); }
+  .name { font-size: 15px; color: var(--text); }
+  .age { color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+  .code { color: var(--accent); text-align: right; }
+  .go { color: var(--muted); text-align: right; }
+  .row:hover .go, .row:focus-visible .go { color: var(--text); }
+  footer {
+    margin-top: 40px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.7;
+    border-top: 1px solid var(--rule);
+    padding-top: 16px;
+  }
+  footer code { color: var(--text); }
+  .empty { margin-top: 28px; padding: 28px 24px; border: 1px dashed var(--rule); border-radius: 8px; color: var(--muted); }
+  .empty strong { color: var(--text); display: block; margin-bottom: 6px; font-weight: 600; }
+  @media (max-width: 560px) {
+    .wrap { padding: 40px 18px 72px; }
+    .cols { display: none; }
+    .row { grid-template-columns: 1fr auto; row-gap: 4px; padding: 14px 4px; }
+    .name { grid-column: 1 / 2; }
+    .go { grid-column: 2 / 3; grid-row: 1 / 2; }
+    .age { grid-column: 1 / 2; grid-row: 2 / 3; text-align: left; font-size: 13px; }
+    .code { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { .row { transition: none; } }
+</style>
+<body>
+<main class="wrap">
+  <div class="head">
+    <h1>Canvas LAN</h1>
+    <span class="count">2 live</span>
+  </div>
+  <p class="endpoint">Served from <code>canvas.hvjhome.net</code></p>
+
+  <div class="cols" aria-hidden="true">
+    <span>Design</span><span>Age</span><span>Short link</span><span></span>
+  </div>
+  <ul>
+    <li>
+      <a class="row" href="/s/f8cedd9f8d863858">
+        <span class="name">agents-cascada-compacta</span>
+        <span class="age">27s</span>
+        <span class="code">/s/f8cedd9f8d863858</span>
+        <span class="go">→</span>
+      </a>
+    </li>
+    <li>
+      <a class="row" href="/s/609c61ef4c505d9f">
+        <span class="name">ghosthvj-logo</span>
+        <span class="age">1m</span>
+        <span class="code">/s/609c61ef4c505d9f</span>
+        <span class="go">→</span>
+      </a>
+    </li>
+    <li>
+      <a class="row" href="/s/1a2b3c4d5e6f7a8b">
+        <span class="name">checkout-payment-sheet</span>
+        <span class="age">12m</span>
+        <span class="code">/s/1a2b3c4d5e6f7a8b</span>
+        <span class="go">→</span>
+      </a>
+    </li>
+  </ul>
+
+  <footer>
+    Each link belongs to one design.<br>
+    Run <code>/canvas-lan:status</code> to see which session owns each endpoint.
+  </footer>
+
+  <section class="empty" aria-label="Empty state">
+    <strong>No canvas is registered on this endpoint.</strong>
+    Open a design and it appears here.
+  </section>
+</main>
+</body>
+</html>

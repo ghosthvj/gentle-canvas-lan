@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "comments": [
+    {
+      "id": "g7zfo6m3",
+      "file": "01-console-rows.html",
+      "selector": "body > main > footer",
+      "excerpt": "Each link belongs to one design and expires with it. Run /canvas-lan:status in Pi to see which session owns this endpoint.",
+      "comment": "Modifica este texto y dejalo así:\n\"Each link belongs to one design.\nRun /canvas-lan:status to see which session owns each endpoint.\"",
+      "createdAt": "2026-12-07T15:04:29.780Z",
+      "status": "resolved",
+      "sentAt": "2026-12-07T15:04:29.847Z",
+      "resolvedAt": "2026-12-07T15:04:42.895Z",
+      "resolution": "Footer shortened to the requested wording: expiry detail dropped, /canvas-lan:status now described as covering each endpoint."
+    },
+    {
+      "id": "60ttt1ho",
+      "file": "01-console-rows.html",
+      "selector": "body > main > section",
+      "excerpt": "No canvas is registered on this endpoint. Open a design in Pi and it appears here.",
+      "comment": "deja el texto como \n\"Open a design and it appears here.\"",
+      "createdAt": "2026-12-07T15:06:24.997Z",
+      "status": "resolved",
+      "sentAt": "2026-12-07T15:06:25.049Z",
+      "resolvedAt": "2026-12-07T15:06:36.248Z",
+      "resolution": "Empty state reduced to one line: the headline was dropped, so the block now reads only 'Open a design and it appears here.'"
+    },
+    {
+      "id": "zs12yaf9",
+      "file": "01-console-rows.html",
+      "selector": "body > main > section",
+      "excerpt": "Open a design and it appears here.",
+      "comment": "perdona, manten el titular\n<strong>No canvas is registered on this endpoint.</strong>, solo era cambiar la segunda linea",
+      "createdAt": "2026-12-07T15:08:25.812Z",
+      "status": "resolved",
+      "sentAt": "2026-12-07T15:08:25.865Z",
+      "resolvedAt": "2026-12-07T15:08:36.058Z",
+      "resolution": "Headline restored: the empty state keeps 'No canvas is registered on this endpoint.' with only the second line changed."
+    },
+    {
+      "id": "gefkmpd8",
+      "file": "01-console-rows.html",
+      "selector": "body > main > p > code",
+      "excerpt": "canvas.hvjhome.net",
+      "comment": "Esto se toma de la configuracion o es un texto fijo?",
+      "createdAt": "2026-12-07T15:12:21.343Z",
+      "status": "resolved",
+      "sentAt": "2026-12-07T15:12:21.398Z",
+      "resolvedAt": "2026-12-07T15:12:27.672Z",
+      "resolution": "Answered, no edit needed: in the artboard it is fixed mockup text, but the real page is emitted by src/proxy.js, which interpolates publicOrigin from config (GENTLE_CANVAS_LAN_PUBLIC_ORIGIN, or derived from ip:port) at request time."
+    }
+  ]
+}
