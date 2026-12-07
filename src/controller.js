@@ -316,11 +316,16 @@ export function createController({ config, createProxy = createCanvasProxy, prob
         registry.clear();
         proxy?.setTarget(null);
         // A client's LAN link points at this local canvas. Once the canvas is
-        // known dead, advertising the link is a lie, so detach here instead of
-        // waiting for the owner to reap the lease.
+        // known dead, advertising the link is a lie, and dropping it only here
+        // would leave the owner forwarding to a dead loopback target until the
+        // lease lapses — so the registration is withdrawn from the owner too.
         if (client && client.registeredUrl === current.url) {
+          const attached = client;
           stopLease();
           client = null;
+          if (attached.canvasId) {
+            await unregisterCanvas(attached.record, attached.canvasId, instanceId, { fetchImpl }).catch(() => {});
+          }
         }
       }
       return false;

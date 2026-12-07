@@ -85,7 +85,7 @@ In the TUI, command results and errors stay in the transcript instead of the one
 
 ## Security
 
-Traffic is plain HTTP and there is no authentication. Tokenized URLs and the short link are **capabilities**: anyone on your network who has one can view the canvas and send comments to the agent. Use it only on a trusted network, never forward the port to the internet, and stop the listener when you are done.
+Traffic is plain HTTP and there is no authentication. Tokenized URLs and the short link are **capabilities**: anyone on your network who has one can view the canvas and send comments to the agent. The plain-text index at `GET /` lists every live canvas and its short link to anyone who can reach the port, so it hands out the capabilities that the token path otherwise requires you to know. That is what makes it useful on a shared machine and what makes it a liability on an untrusted network: keep the listener on devices you trust. Use it only on a trusted network, never forward the port to the internet, and stop the listener when you are done.
 
 ## Docs
 

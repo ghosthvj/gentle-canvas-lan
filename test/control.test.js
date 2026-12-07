@@ -485,3 +485,23 @@ test('renewal is refused for a canvas the book does not know', async t => {
   });
   assert.equal(unauthenticated.status, 403, 'the secret still gates renewal');
 });
+
+test('an expired lease is revoked at its deadline and cannot be renewed back', async t => {
+  const { p, releases } = await plane(t, { leaseTtlMs: 80 });
+  const registered = await controlRequest(p.port, '/register', {
+    auth: secret, method: 'POST', body: JSON.stringify({ url: canvasUrl, instanceId }),
+  });
+  const { canvasId } = JSON.parse(registered.text);
+  assert.equal(p.entries().length, 1);
+
+  // No sweep window: the deadline itself revokes.
+  await new Promise(resolve => setTimeout(resolve, 130));
+  assert.equal(p.entries().length, 0, 'expiry revokes without waiting for a sweep');
+  assert.deepEqual(releases, [canvasToken]);
+
+  const late = await controlRequest(p.port, '/renew', {
+    auth: secret, method: 'POST', body: JSON.stringify({ canvasId, instanceId }),
+  });
+  assert.equal(late.status, 404, 'a revoked registration is never resurrected');
+  assert.equal(p.entries().length, 0);
+});

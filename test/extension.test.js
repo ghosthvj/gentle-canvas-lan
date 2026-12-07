@@ -797,3 +797,38 @@ test('a client session refuses a settings change instead of creating a second tr
   assert.match(text, /client of the Pi process that owns the endpoint/);
   await f.emit('session_shutdown');
 });
+
+test('a session without a controller refuses to rewrite settings another process owns', async t => {
+  const { createServer } = await import('node:http');
+  const { writeDiscovery } = await import('../src/discovery.js');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+
+  const dir = await mkdtemp(join(tmpdir(), 'canvas-lan-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const secret = 's'.repeat(43);
+  const instanceId = 'instance-from-the-owner';
+  const server = createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${secret}`) { res.writeHead(401).end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ instanceId }));
+  });
+  server.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const settingsPath = join(dir, 'config.json');
+  await writeDiscovery(join(dir, 'lan-proxy.json'), {
+    instanceId, pid: 4242, ip: '192.168.1.20', port: 34316,
+    controlPort: server.address().port, secret,
+  });
+
+  const f = fixture({ settingsPath, inputResponses: ['192.168.1.20', '19000', ''] });
+  await f.commands.get('canvas-lan:setup').handler('', f.ctx);
+  const [text, level] = f.notices.at(-1);
+  assert.equal(level, 'error');
+  assert.match(text, /Pi pid 4242 owns the endpoint 192\.168\.1\.20:34316/,
+    'even without a controller, a live owner blocks a settings rewrite');
+  await f.emit('session_shutdown');
+});

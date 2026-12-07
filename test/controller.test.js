@@ -618,3 +618,29 @@ test('a client keeps its lease alive and a stopped client leaves the book', asyn
   assert.equal((await lanRequest(opened.port, `/${ownerCanvasToken}/d/demo/?view=1`)).body, 'owner-canvas',
     'the owner canvas is not a leased registration and never expires');
 });
+
+test('a dead local canvas withdraws its registration from the owner', async t => {
+  const { path } = await scratch(t, 'dead-withdraw');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); });
+
+  const owner = createController({ config: { ...config, leaseTtlMs: 60000 }, discoveryPath: path });
+  t.after(() => owner.shutdown());
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+
+  const client = createController({
+    config: { ...config, port: opened.port, leaseTtlMs: 60000 }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+  assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=2`)).status, 200);
+
+  // The local canvas dies. The owner must stop forwarding now, not when a lease
+  // that will never lapse on its own finally expires.
+  await closeUpstream(clientUpstream);
+  assert.equal(await client.checkCanvas(), false);
+  assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=2`)).status, 404,
+    'the registration is withdrawn at once, not left to the lease');
+  assert.equal((await lanRequest(opened.port, `/${ownerCanvasToken}/d/demo/?view=1`)).body, 'owner-canvas');
+});

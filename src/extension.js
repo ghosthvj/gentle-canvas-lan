@@ -1,6 +1,6 @@
 import { readConfig } from './config.js';
 import { createController } from './controller.js';
-import { describeFailure } from './discovery.js';
+import { describeFailure, probeOwner, readDiscovery } from './discovery.js';
 import { createOriginInspector } from './origin-check.js';
 import { attachSidebar } from './sidebar-adapter.js';
 import { createLanPanel } from './lan-panel.js';
@@ -256,6 +256,15 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
     const currentRole = controller?.status().role;
     if (currentRole === 'client') {
       return showNotice(ctx, 'Canvas LAN settings cannot change from this session: it is a client of the Pi process that owns the endpoint. Run /canvas-lan:setup there.', 'error');
+    }
+    if (!controller) {
+      // No controller yet, but another process may already own this endpoint.
+      // Rewriting the shared settings from here would give one machine two
+      // truths about where its LAN endpoint lives.
+      const record = await readDiscovery(discoveryPath).catch(() => null);
+      if (record && record.pid !== process.pid && await probeOwner(record)) {
+        return showNotice(ctx, `Canvas LAN settings cannot change from this session: Pi pid ${record.pid} owns the endpoint ${record.ip}:${record.port}. Run /canvas-lan:setup there.`, 'error');
+      }
     }
     let next;
     try {
