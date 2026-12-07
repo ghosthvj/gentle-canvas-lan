@@ -106,6 +106,14 @@ export function createControlPlane({
   const boundPort = { current: null };
   const sockets = new Set();
   const failures = new Map();
+  // The failure-bucket policy is deliberately parallel to the data plane's
+  // (src/proxy.js): same per-address bucket, same window accounting, same
+  // limit-to-429 conversion, same sweeper reset. It is restated here instead
+  // of shared because the data plane is frozen 0.1.2 behaviour this branch
+  // must not touch, and the control plane must not grow a dependency on it.
+  // The two implementations must change together — a caller can probe either
+  // plane from the same address, and diverging windows, limits or resets would
+  // make one plane a softer target than the other.
   // Expire failure buckets so a corrected caller recovers without a restart.
   const sweeper = setInterval(() => {
     const now = Date.now();
@@ -145,6 +153,8 @@ export function createControlPlane({
       let responseStatus = status;
       // Capability guesses (wrong host, secret or route) count per address
       // like the data plane; legitimate requests are never converted to 429.
+      // The bucket update mirrors the data plane's — see the note at the
+      // sweeper above: the two must change together.
       if (counted) {
         const address = req.socket.remoteAddress ?? 'unknown';
         const now = Date.now();
@@ -181,8 +191,16 @@ export function createControlPlane({
       chunks.push(chunk);
     });
     req.on('error', failure);
+    // An aborted or timed-out request never emits 'end': settle on every
+    // terminal path so the handler always exits instead of pending forever
+    // with its chunks and closures retained. The bytes already received then
+    // flow through the same validation as a completed request; a connection
+    // reset mid-body still marks the request rejected, so a dead client never
+    // mutates the registry.
     await new Promise(resolve => {
       req.on('end', resolve);
+      req.on('error', resolve);
+      req.on('close', resolve);
       req.resume();
     });
     if (rejected) return;

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createController } from '../src/controller.js';
@@ -100,7 +100,22 @@ test('concurrent starts share one listener and stop cancels a pending start', as
   const started = new Promise(resolve => { entered = resolve; });
   const gate = new Promise(resolve => { release = resolve; });
   const f = fake(async () => { entered(); await gate; });
-  const c = createController({ config, createProxy: f.createProxy, discoveryPath: path });
+  // The control-plane gate below is disarmed until the second phase arms it,
+  // so ordinary starts never wait on it.
+  let armed = false;
+  let releaseControl;
+  let controlEntered;
+  const controlGate = new Promise(resolve => { releaseControl = resolve; });
+  const controlStarted = new Promise(resolve => { controlEntered = resolve; });
+  let controlStops = 0;
+  const c = createController({
+    config, createProxy: f.createProxy, discoveryPath: path,
+    createControl: () => ({
+      port: 45678,
+      start: async () => { if (armed) { controlEntered(); await controlGate; } },
+      stop: async () => { controlStops++; },
+    }),
+  });
   const a = c.start();
   const b = c.start();
   await started;
@@ -111,7 +126,70 @@ test('concurrent starts share one listener and stop cancels a pending start', as
   assert.equal(f.calls.starts, 1);
   assert.equal(f.calls.stops, 1);
   assert.equal((await c.start()).running, true);
+  await c.stop();
+
+  // The same cancellation must hold when the pause sits inside the owner's
+  // control-plane startup rather than the proxy bind: a stop that lands while
+  // ownership is being set up must never let the start resolve as an owner.
+  armed = true;
+  const cancelled = c.start();
+  await controlStarted;
+  const stopping = c.stop();
+  releaseControl();
+  const answer = await cancelled;
+  await stopping;
+  assert.equal(answer.running, false, 'ownership is never committed for a stale ticket');
+  assert.equal(answer.role, null);
+  assert.equal(c.status().running, false);
+  assert.equal(f.calls.stops, 3, 'the proxy bound by the cancelled start is released');
+  assert.equal(controlStops, 2, 'the control listener it opened is closed too');
+  assert.equal(await readDiscovery(path), null, 'no record outlives the cancelled start');
   await c.shutdown();
+});
+
+test('a record-removal failure never strands the proxy listener past the stop', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'canvas-lan-strand-'));
+  t.after(async () => {
+    await chmod(dir, 0o700).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  const path = join(dir, 'lan-proxy.json');
+  const f = fake();
+  const c = createController({ config, createProxy: f.createProxy, discoveryPath: path });
+  const started = await c.start();
+  assert.equal(started.role, 'owner');
+  const record = await readDiscovery(path);
+  assert.notEqual(record, null);
+  // Permissions revoked under the live session: the record stays readable
+  // (so it is verifiably ours) but can no longer be removed. The removal is
+  // best-effort, yet it must never cost the release of the listeners.
+  await chmod(dir, 0o500);
+  const stopped = await c.stop();
+  assert.equal(stopped.running, false, 'a best-effort removal failure never fails the stop');
+  assert.equal(f.calls.stops, 1, 'the proxy listener is released regardless');
+  assert.equal(await probeOwner(record), false, 'the control listener is closed too');
+  assert.equal(c.status().running, false);
+  assert.equal(c.status().role, null);
+});
+
+test('a listener-stop failure surfaces after every release step still ran', async t => {
+  const { path } = await scratch(t, 'surface');
+  const f = fake();
+  let controlStops = 0;
+  const c = createController({
+    config, createProxy: f.createProxy, discoveryPath: path,
+    createControl: () => ({
+      port: 45678,
+      start: async () => {},
+      stop: async () => { controlStops++; throw new Error('control plane refused to close'); },
+    }),
+  });
+  await c.start();
+  await assert.rejects(c.stop(), /control plane refused to close/);
+  assert.equal(controlStops, 1);
+  assert.equal(f.calls.stops, 1, 'the proxy release runs even when the control stop failed');
+  assert.equal(await readDiscovery(path), null, 'record removal still ran');
+  assert.equal(c.status().running, false);
 });
 
 test('real occupied port fails without stealing it; later explicit start can recover', async t => {
@@ -208,10 +286,11 @@ test('a non-EADDRINUSE bind failure is rethrown unchanged', async t => {
   // The fake bind always fails, so the record path is indeed never written;
   // injecting it purely keeps shutdown's removeDiscovery off the developer's
   // real configuration directory.
+  const { path } = await scratch(t, 'denied');
   const c = createController({
     config,
     createProxy: () => ({ setTarget() {}, async start() { throw original; }, async stop() {} }),
-    discoveryPath: await scratch(t, 'denied'),
+    discoveryPath: path,
   });
   await assert.rejects(c.start(), error => error === original);
   await c.shutdown();
@@ -258,7 +337,6 @@ const lanRequest = (port, path, headers = {}) => new Promise((resolve, reject) =
 });
 
 const ownerCanvasToken = 'yabajDuaisDhadnm';
-const ownerCanvas = 'http://127.0.0.1:40223/yabajDuaisDhadnm/d/demo/?view=1';
 const clientCanvasToken = 'z'.repeat(32);
 const clientCanvasUrl = `http://127.0.0.1:40224/${clientCanvasToken}/?view=2`;
 const listenUpstream = async handler => {

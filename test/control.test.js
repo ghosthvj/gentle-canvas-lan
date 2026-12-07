@@ -221,6 +221,50 @@ test('request bodies beyond the cap and wrong hosts are rejected without handlin
   assert.equal(streamed.status, 413, 'an undeclared oversize body is cut while streaming');
 });
 
+test('a request that dies mid-body settles its handler instead of pending forever', async t => {
+  const { p, admissions } = await plane(t, { requestTimeoutMs: 150 });
+  const body = JSON.stringify({ url: canvasUrl, instanceId });
+  // A request whose declared length is never completed is destroyed by the
+  // request timeout: no 'end' is ever emitted, yet the handler must exit and
+  // flow the bytes it already received through the ordinary validation.
+  await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port: p.port, path: '/register', method: 'POST',
+      headers: {
+        host: `127.0.0.1:${p.port}`, authorization: `Bearer ${secret}`,
+        'content-type': 'application/json', 'content-length': String(body.length + 1),
+      },
+    }, res => { res.resume(); res.on('end', resolve); });
+    req.on('error', resolve); // the destroyed connection is the expected outcome
+    req.write(body);
+    // The declared length is never completed, so only the timeout ends it.
+  });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(admissions.length, 1, 'the handler exited through its normal flow');
+  assert.equal(p.entries().length, 1);
+  const health = await controlRequest(p.port, '/health', { auth: secret });
+  assert.equal(health.status, 200, 'the plane keeps serving after a dead request');
+
+  // A client that aborts mid-body (connection reset after its bytes were
+  // flushed) must never mutate the registry, and must not strand its handler
+  // either: the same terminal paths settle it.
+  await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port: p.port, path: '/register', method: 'POST',
+      headers: {
+        host: `127.0.0.1:${p.port}`, authorization: `Bearer ${secret}`,
+        'content-type': 'application/json', 'content-length': String(body.length + 1),
+      },
+    });
+    req.on('error', resolve);
+    req.write(body, () => req.destroy());
+  });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(admissions.length, 1, 'a reset client never registers a canvas');
+  assert.equal(p.entries().length, 1);
+  assert.equal((await controlRequest(p.port, '/health', { auth: secret })).status, 200);
+});
+
 test('secret guesses are rate-limited while real traffic is not', async t => {
   const { p } = await plane(t, { failureLimit: 2 });
   assert.equal((await controlRequest(p.port, '/health', { auth: 'guess' })).status, 403);
@@ -240,13 +284,10 @@ test('registerCanvas and unregisterCanvas only accept a well-formed answer', asy
   assert.equal(await unregisterCanvas(record, answer.canvasId, instanceId), true);
 
   await assert.rejects(registerCanvas({ controlPort: 1, secret: 't'.repeat(43) }, canvasUrl, instanceId));
-  const garbage = createControlPlane({ secret, instanceId, publicOrigin, shortCode, admit() {}, release() {}, taken: () => false });
-  await garbage.start();
   const brokenServer = http.createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"unexpected":true}'); });
   brokenServer.listen(0, '127.0.0.1');
   await once(brokenServer, 'listening');
   await assert.rejects(registerCanvas({ controlPort: brokenServer.address().port, secret: 't'.repeat(43) }, canvasUrl, instanceId));
-  await garbage.stop();
   await new Promise(resolve => { brokenServer.close(resolve); brokenServer.closeAllConnections(); });
 });
 
