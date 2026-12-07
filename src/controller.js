@@ -187,6 +187,18 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       const current = registry.current;
       if (current && current.url !== client.registeredUrl) {
         const answer = await registerCanvas(client.record, current.url, instanceId, { fetchImpl });
+        // Registration is asynchronous too: a stop that landed while it was
+        // pending must win, exactly like the owner path below. The rotation it
+        // just committed is withdrawn so the owner does not keep an entry this
+        // session will never advertise.
+        if (disposed || !enabled || ticket !== generation) {
+          await unregisterCanvas(client.record, answer.canvasId, instanceId, { fetchImpl }).catch(() => {});
+          // Every one of those conditions means a stop was requested, so this
+          // session must stop looking live immediately rather than after the
+          // queued cleanup drains.
+          client = null;
+          return status();
+        }
         client = { ...client, ...answer, registeredUrl: current.url };
       }
       return status();

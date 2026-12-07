@@ -540,3 +540,47 @@ test('stop then start re-owns with a fresh record; a newer owner record survives
   assert.equal((await readDiscovery(path)).instanceId, 'instance-newernewer',
     'the newer owner keeps its record');
 });
+
+test('a stop during a client re-registration never commits the rotation', async t => {
+  const { path } = await scratch(t, 'client-cancel');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const owner = createController({ config, discoveryPath: path });
+  t.after(() => owner.shutdown());
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+
+  // Gate only the rotation's registration, so the stop lands while it is pending.
+  let gateNext = false;
+  let releaseRotation;
+  const rotationGate = new Promise(resolve => { releaseRotation = resolve; });
+  let enteredRotation;
+  const rotationStarted = new Promise(resolve => { enteredRotation = resolve; });
+  const client = createController({
+    config: { ...config, port: opened.port }, discoveryPath: path,
+    fetchImpl: async (...args) => {
+      if (gateNext) { enteredRotation(); await rotationGate; }
+      return fetch(...args);
+    },
+  });
+  t.after(() => client.shutdown());
+  const attached = await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+  assert.equal(attached.role, 'client');
+
+  gateNext = true;
+  const pending = client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=3`);
+  await rotationStarted;
+  const stopping = client.stop();
+  releaseRotation();
+  const settled = await pending;
+  await stopping;
+
+  assert.equal(settled.running, false, 'a cancelled rotation never resolves as running');
+  assert.equal(settled.lanUrl, null, 'a cancelled rotation is never advertised');
+  assert.equal((await client.status()).running, false);
+  assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=3`)).status, 404,
+    'the cancelled rotation is withdrawn from the owner');
+  assert.equal((await owner.status()).role, 'owner', 'the owner keeps serving');
+  await client.shutdown();
+});
