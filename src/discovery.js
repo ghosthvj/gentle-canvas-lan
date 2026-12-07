@@ -56,19 +56,30 @@ export async function writeDiscovery(path, values = {}) {
   if (!record) throw new TypeError('Discovery record is incomplete.');
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${process.pid}.tmp`;
-  // 'wx' refuses to create through a pre-planted symlink or leftover temp file.
-  let handle;
+  const attempt = async () => {
+    // 'wx' refuses to create through a pre-planted symlink or leftover temp file.
+    let handle;
+    try {
+      handle = await open(temporary, 'wx', 0o600);
+      await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`);
+      await handle.close();
+      handle = undefined;
+      await chmod(temporary, 0o600); // Mode is a request with 'wx'; enforce it after creation.
+      await rename(temporary, path);
+    } catch (error) {
+      if (handle) await handle.close().catch(() => {});
+      await unlink(temporary).catch(() => {}); // unlink never follows a symlink
+      throw error;
+    }
+  };
   try {
-    handle = await open(temporary, 'wx', 0o600);
-    await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`);
-    await handle.close();
-    handle = undefined;
-    await chmod(temporary, 0o600); // Mode is a request with 'wx'; enforce it after creation.
-    await rename(temporary, path);
+    await attempt();
   } catch (error) {
-    if (handle) await handle.close().catch(() => {});
-    await unlink(temporary).catch(() => {});
-    throw error;
+    // A temp file left behind by a crashed write of this same pid would block the
+    // exclusive create forever. It is ours by naming convention, and unlinking it
+    // still never writes through a symlink, so retry exactly once.
+    if (error.code !== 'EEXIST') throw error;
+    await attempt();
   }
   return record;
 }
@@ -143,18 +154,18 @@ export function describeFailure(error, endpoint = null, action = 'start the LAN 
   const head = `Could not ${action}: `;
   if (code === 'EADDRINUSE') {
     if (owner?.pid && owner.alive && owner.answers) {
-      return `${head}${address} is already served by another Pi session (pid ${owner.pid}). `
+      return `${head}EADDRINUSE for ${address} — already served by another Pi session (pid ${owner.pid}). `
         + 'Run /canvas-lan:status to see it, or pick another port in /canvas-lan:setup.';
     }
     if (owner?.pid && owner.alive) {
-      return `${head}${address} is already in use. The ownership record points at pid ${owner.pid}, `
+      return `${head}EADDRINUSE for ${address} — the ownership record points at pid ${owner.pid}, `
         + 'which is running but does not answer on its control port. Close it or pick another port in /canvas-lan:setup.';
     }
     if (owner?.pid) {
-      return `${head}${address} is already in use. The ownership record points at pid ${owner.pid}, `
+      return `${head}EADDRINUSE for ${address} — the ownership record points at pid ${owner.pid}, `
         + 'which is no longer running. Close the program holding the port or pick another port in /canvas-lan:setup.';
     }
-    return `${head}${address} is already in use by another program. Pick another port in /canvas-lan:setup.`;
+    return `${head}EADDRINUSE for ${address} — already in use by another program. Pick another port in /canvas-lan:setup.`;
   }
   return `${head}${address} reported ${code ?? 'an unknown error'}.`;
 }

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -68,8 +68,10 @@ test('publishing is atomic and user-only, and refuses a pre-planted symlink', as
   const target = join(dir, 'target.json');
   await writeFile(target, 'keep');
   await symlink(target, `${doomed}.${process.pid}.tmp`);
-  await assert.rejects(writeDiscovery(doomed, record), { code: 'EEXIST' });
+  // A planted temp path is cleared, never written through, and the write recovers.
+  await writeDiscovery(doomed, record);
   assert.equal(await readFile(target, 'utf8'), 'keep', 'the symlink target is never written through');
+  assert.equal((await readDiscovery(doomed)).pid, 4242);
 
   await assert.rejects(writeDiscovery(join(dir, 'bad.json'), { ...record, secret: undefined }), TypeError);
 });
@@ -119,6 +121,7 @@ test('failure messages name the endpoint, the code and the recorded owner', () =
   const endpoint = { host: '192.0.2.10', port: 9898 };
   const served = describeFailure(new EndpointBusyError('192.0.2.10', 9898, { pid: 4242, alive: true, answers: true }), endpoint);
   assert.match(served, /192\.0\.2\.10:9898/);
+  assert.match(served, /EADDRINUSE/);
   assert.match(served, /pid 4242/);
   assert.match(served, /already served by another Pi session/);
   assert.match(served, /\/canvas-lan:status/);
@@ -139,4 +142,41 @@ test('failure messages name the endpoint, the code and the recorded owner', () =
 
   assert.equal(describeFailure(new TypeError('IP must be a concrete unicast address.')), 'IP must be a concrete unicast address.');
   assert.match(describeFailure(new Error('boom')), /the configured endpoint/);
+});
+
+test('a symlink at the record path itself is replaced, never written through', async t => {
+  const { dir, path } = await scratch(t);
+  const victim = join(dir, 'victim.txt');
+  await writeFile(victim, 'keep');
+  await symlink(victim, path);
+  await writeDiscovery(path, record);
+  assert.equal(await readFile(victim, 'utf8'), 'keep');
+  assert.equal((await stat(path)).isFile(), true);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+});
+
+test('a throw after the temp file exists leaves no temp and no partial record', async t => {
+  const { dir, path } = await scratch(t);
+  await writeDiscovery(path, record);
+  const before = await readFile(path, 'utf8');
+  const blocked = join(dir, 'blocked.json');
+  await mkdir(blocked); // renaming onto a directory fails
+  await assert.rejects(writeDiscovery(blocked, record));
+  assert.deepEqual((await readdir(dir)).filter(name => name.endsWith('.tmp')), []);
+  assert.equal(await readFile(path, 'utf8'), before);
+});
+
+test('liveness treats EPERM as alive and only ever sends signal 0', () => {
+  const signals = [];
+  const original = process.kill;
+  process.kill = (_pid, signal) => {
+    signals.push(signal);
+    throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+  };
+  try {
+    assert.equal(isProcessAlive(1234), true);
+  } finally {
+    process.kill = original;
+  }
+  assert.deepEqual(signals, [0], 'liveness never signals the inspected process');
 });

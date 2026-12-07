@@ -187,3 +187,40 @@ test('a record describing another endpoint never claims the occupied port', asyn
   assert.equal(probed, 0);
   assert.equal(occupied.listening, true);
 });
+
+test('a non-EADDRINUSE bind failure is rethrown unchanged', async () => {
+  const original = Object.assign(new Error('denied'), { code: 'EACCES' });
+  const c = createController({
+    config,
+    createProxy: () => ({ setTarget() {}, async start() { throw original; }, async stop() {} }),
+  });
+  await assert.rejects(c.start(), error => error === original);
+  await c.shutdown();
+});
+
+test('a record for a different address never classifies the endpoint', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'canvas-lan-ip-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'lan-proxy.json');
+  const occupied = http.createServer();
+  occupied.listen(0, '127.0.0.1');
+  await once(occupied, 'listening');
+  const port = occupied.address().port;
+  let probed = 0;
+  await writeDiscovery(path, {
+    instanceId: 'instance-cccccccc', pid: process.pid, ip: '10.0.0.5', port,
+    controlPort: 41237, secret: 's'.repeat(43),
+  });
+  const c = createController({
+    config: { ...config, port }, discoveryPath: path,
+    probeRecord: async () => { probed++; return true; },
+  });
+  t.after(async () => { await c.shutdown(); if (occupied.listening) await new Promise(r => occupied.close(r)); });
+  await assert.rejects(c.start(), error => {
+    assert.equal(error.code, 'EADDRINUSE');
+    assert.equal(error.owner, null, 'a different address is not this endpoint');
+    return true;
+  });
+  assert.equal(probed, 0);
+  assert.equal(occupied.listening, true);
+});
