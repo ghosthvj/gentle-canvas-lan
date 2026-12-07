@@ -589,3 +589,32 @@ test('a stop during a client re-registration never commits the rotation', async 
   assert.equal((await owner.status()).role, 'owner', 'the owner keeps serving');
   await client.shutdown();
 });
+
+test('a client keeps its lease alive and a stopped client leaves the book', async t => {
+  const { path } = await scratch(t, 'lease');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const owner = createController({ config: { ...config, leaseTtlMs: 150 }, discoveryPath: path });
+  t.after(() => owner.shutdown());
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+
+  const client = createController({
+    config: { ...config, port: opened.port, leaseTtlMs: 150, leaseRenewMs: 40 }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  const attached = await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+  assert.equal(attached.role, 'client');
+
+  // Three TTLs later the guest still forwards: the client renewed on its own.
+  await new Promise(resolve => setTimeout(resolve, 450));
+  assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=2`)).status, 200,
+    'a renewing client outlives its first lease');
+
+  await client.stop();
+  assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=2`)).status, 404,
+    'a stopped client leaves the book');
+  assert.equal((await lanRequest(opened.port, `/${ownerCanvasToken}/d/demo/?view=1`)).body, 'owner-canvas',
+    'the owner canvas is not a leased registration and never expires');
+});

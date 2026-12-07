@@ -34,6 +34,7 @@ export function createControlPlane({
   secret, instanceId, publicOrigin,
   maxRegistrations = 16, maxBodyBytes = 8192, maxConnections = 16,
   failureLimit = 30, failureWindowMs = 60000, requestTimeoutMs = 5000,
+  leaseTtlMs = 30000,
   admit = () => {}, release = () => {}, taken = () => false,
 }) {
   if (typeof secret !== 'string' || !SECRET_PATTERN.test(secret)) {
@@ -54,8 +55,7 @@ export function createControlPlane({
 
   // The book is the single registry of guest canvases; the proxy holds the very
   // same entry objects via `admit`, so forwarding and bookkeeping cannot drift.
-  const book = new Map();
-  const register = (url, instance) => {
+  const book = new Map();  const register = (url, instance) => {
     if (typeof url !== 'string' || typeof instance !== 'string' || !INSTANCE_ID_PATTERN.test(instance)) {
       throw new RegistrationError(400);
     }
@@ -83,6 +83,9 @@ export function createControlPlane({
       // One code per registration: the endpoint holds a link per live canvas
       // instead of one pointing at whichever registered last.
       code: randomBytes(8).toString('hex'),
+      // A registration is a lease, not a fact: a client that stops renewing is
+      // reaped instead of being forwarded to forever.
+      leaseUntil: Date.now() + leaseTtlMs,
     });
     if (mine) {
       book.delete(mine.token);
@@ -101,7 +104,28 @@ export function createControlPlane({
     release(entry);
     return true;
   };
-  const entries = () => [...book.values()];
+  const renew = (canvasId, instance) => {
+    if (typeof canvasId !== 'string' || typeof instance !== 'string') return false;
+    const entry = [...book.values()].find(candidate =>
+      candidate.canvasId === canvasId && candidate.instanceId === instance);
+    if (!entry) return false;
+    book.set(entry.token, Object.freeze({ ...entry, leaseUntil: Date.now() + leaseTtlMs }));
+    return true;
+  };
+  // Expiry is a property of the book, not of a request: a client killed without
+  // unregistering disappears once its lease lapses.
+  const reap = () => {
+    const now = Date.now();
+    for (const entry of [...book.values()]) {
+      if (entry.leaseUntil <= now) {
+        book.delete(entry.token);
+        release(entry);
+      }
+    }
+  };
+  const reaper = setInterval(reap, Math.min(10000, Math.max(25, Math.floor(leaseTtlMs / 3))));
+  reaper.unref();
+  const entries = () => [...book.values()].filter(entry => entry.leaseUntil > Date.now());
 
   const boundPort = { current: null };
   const sockets = new Set();
@@ -177,7 +201,7 @@ export function createControlPlane({
     }
     const route = `${req.method} ${req.url}`;
     if (route === 'GET /health') return respond(200, { instanceId });
-    if (route !== 'POST /register' && route !== 'POST /unregister') return fail(404, true);
+    if (route !== 'POST /register' && route !== 'POST /unregister' && route !== 'POST /renew') return fail(404, true);
 
     const declared = Number.parseInt(req.headers['content-length'] ?? '', 10);
     if (Number.isInteger(declared) && declared > maxBodyBytes) return fail(413);
@@ -223,6 +247,12 @@ export function createControlPlane({
           shortUrl: `${publicOrigin}/s/${entry.code}`,
         });
       }
+      if (route === 'POST /renew') {
+        // Renewal carries no payload of its own: the book is the only authority
+        // on what a canvas id belongs to.
+        if (!renew(payload.canvasId, payload.instanceId)) throw new RegistrationError(404);
+        return respond(200, { ok: true });
+      }
       unregister(payload.canvasId, payload.instanceId);
       return respond(200, { ok: true });
     } catch (error) {
@@ -251,6 +281,7 @@ export function createControlPlane({
       return boundPort.current;
     },
     async stop() {
+      clearInterval(reaper);
       clearInterval(sweeper);
       const closed = new Promise(resolve => server.close(resolve));
       for (const socket of sockets) socket.destroy();
@@ -290,6 +321,23 @@ export async function unregisterCanvas(record, canvasId, instanceId, { fetchImpl
   if (!record || typeof canvasId !== 'string') return false;
   try {
     const response = await fetchImpl(`http://127.0.0.1:${record.controlPort}/unregister`, {
+      method: 'POST', redirect: 'error',
+      headers: { authorization: `Bearer ${record.secret}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ canvasId, instanceId }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    try { await response.body?.cancel(); } catch {}
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Keep this session's registration alive on the owner's book. */
+export async function renewCanvas(record, canvasId, instanceId, { fetchImpl = fetch, timeoutMs = 2000 } = {}) {
+  if (!record || typeof canvasId !== 'string') return false;
+  try {
+    const response = await fetchImpl(`http://127.0.0.1:${record.controlPort}/renew`, {
       method: 'POST', redirect: 'error',
       headers: { authorization: `Bearer ${record.secret}`, 'content-type': 'application/json' },
       body: JSON.stringify({ canvasId, instanceId }),

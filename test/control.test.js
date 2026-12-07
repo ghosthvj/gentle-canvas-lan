@@ -444,3 +444,44 @@ test('a registration answer is minted by the owner, never copied from the caller
   assert.equal(admissions[0].token, canvasToken);
   assert.equal(admissions[0].canvasId, payload.canvasId, 'the admitted entry is the minted one');
 });
+
+test('a registration is a lease: it expires without renewal and renewal extends it', async t => {
+  const { p, releases } = await plane(t, { leaseTtlMs: 120 });
+  const first = await controlRequest(p.port, '/register', {
+    auth: secret, method: 'POST', body: JSON.stringify({ url: canvasUrl, instanceId }),
+  });
+  assert.equal(first.status, 200);
+  const { canvasId } = JSON.parse(first.text);
+  assert.equal(p.entries().length, 1, 'a fresh registration is live');
+
+  // Renewal keeps it: wait past the TTL with a renewal in the middle.
+  await new Promise(resolve => setTimeout(resolve, 70));
+  const renewed = await controlRequest(p.port, '/renew', {
+    auth: secret, method: 'POST', body: JSON.stringify({ canvasId, instanceId }),
+  });
+  assert.equal(renewed.status, 200);
+  await new Promise(resolve => setTimeout(resolve, 70));
+  assert.equal(p.entries().length, 1, 'a renewed lease survives past the original expiry');
+
+  // Without renewal it lapses and the owner releases the canvas.
+  await new Promise(resolve => setTimeout(resolve, 220));
+  assert.equal(p.entries().length, 0, 'an unrenewed lease is reaped');
+  assert.deepEqual(releases, [canvasToken], 'the reaped entry leaves the data plane');
+});
+
+test('renewal is refused for a canvas the book does not know', async t => {
+  const { p } = await plane(t);
+  const unknown = await controlRequest(p.port, '/renew', {
+    auth: secret, method: 'POST',
+    body: JSON.stringify({ canvasId: '99999999-9999-9999-9999-999999999999', instanceId }),
+  });
+  assert.equal(unknown.status, 404);
+  const foreign = await controlRequest(p.port, '/renew', {
+    auth: secret, method: 'POST', body: JSON.stringify({ canvasId: 42, instanceId }),
+  });
+  assert.equal(foreign.status, 404, 'a malformed canvas id never renews anything');
+  const unauthenticated = await controlRequest(p.port, '/renew', {
+    method: 'POST', body: JSON.stringify({ canvasId: 42, instanceId }),
+  });
+  assert.equal(unauthenticated.status, 403, 'the secret still gates renewal');
+});
