@@ -1,0 +1,73 @@
+# Two sessions, one LAN endpoint
+
+The canvas LAN endpoint is a per-machine singleton: one fixed `IP:PORT` from one
+`config.json`. Two Pi sessions that both open a design therefore want the same
+endpoint. Before this change the second one simply failed to bind and fell back to a
+loopback link.
+
+Now the first process **owns** it and later processes **attach** to that owner.
+
+## Roles
+
+```text
+~/.config/gentle-canvas-lan/
+├── config.json        settings, shared by every session (ip, port, publicOrigin)
+└── lan-proxy.json     published by the OWNER only: instanceId, pid, ip, port,
+                       controlPort, secret, startedAt
+```
+
+**Owner** — the process that bound the endpoint. It serves the data plane on the
+configured address and a control plane on `127.0.0.1:<ephemeral>`, and publishes the
+record.
+
+**Client** — a process that could not bind because a live owner already had it. It
+registers its canvas with that owner and serves nothing itself.
+
+The control plane is loopback-only on purpose: a registration endpoint reachable from
+the LAN would let any host on the network publish a target through the proxy.
+
+## Control plane
+
+| Route | Purpose |
+| --- | --- |
+| `GET /health` | Proves the recorded owner is still the owner it claims to be. |
+| `POST /register` | Admits a canvas: loopback targets only, registry capped, a token held by another instance is refused. Answers `canvasId`, `token`, `lanUrl` and the short code it minted. |
+| `POST /renew` | Extends a registration's lease. |
+| `POST /unregister` | Withdraws it. |
+
+Every route requires `authorization: Bearer <secret>` from the record, compared in
+constant time **before** the body is parsed or anything happens. Rejections are plain
+statuses that echo nothing: no URL, no token, no secret.
+
+## Leases
+
+A registration is a lease, not a fact. `GENTLE_CANVAS_LAN_LEASE_TTL_MS` (default
+`30000`) is how long it survives without a renewal, and
+`GENTLE_CANVAS_LAN_LEASE_RENEW_MS` (default `10000`, clamped below the TTL) is how often
+the client renews.
+
+When a lease lapses the owner releases the entry from the routing table, so forwarding,
+the `/` index and the short code all stop at once. That is what handles a session that
+dies without unregistering.
+
+The owner's own canvas is not a leased registration and never expires.
+
+A client that misses two renewals in a row treats the owner as gone: it stops
+advertising its link and tries to take the endpoint over itself.
+
+## Failure modes
+
+| Situation | What happens |
+| --- | --- |
+| Second session, live owner | Attaches; both canvases serve through one listener, each with its own short code. |
+| Record missing or for another address | The port belongs to something else. The notice names the error code and the address; nothing is killed and nothing is taken over. |
+| Record present, pid dead or control plane silent | Reported as such, naming the pid. The record is removed only when that pid is verifiably dead. |
+| Client stopped | Unregisters and leaves the owner serving. |
+| Owner stopped or shut down | The record is withdrawn, so the next session can become the owner. |
+| Configuration directory not writable | The owner still serves its own canvas, `/canvas-lan:status` warns that the record could not be written, and other sessions cannot attach. |
+
+## What this does not do
+
+No TLS, no remote administration, no sharing across machines, no automatic port
+selection. Nothing here kills or reaps another Pi process, and no request path takes
+over a port that something else holds.

@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.2.0] - 2026-12-07
+
+- **Concurrent Pi sessions share one LAN endpoint.** The first session to bind owns it
+  and publishes a discovery record beside its settings; a later session finds that
+  record, attaches as a client and gets a working LAN link instead of a busy-port
+  failure. Attaching never displaces the owner's own canvas.
+- **Breaking: the short link is per canvas, not per machine.** `/s/<code>` used to follow
+  whichever canvas registered last, so with two sessions it could point at somebody
+  else's design. Every live registration now gets its own code, stable for that
+  registration and released with it. A card's link no longer survives reopening a
+  design; the new link replaces it.
+- New plain-text index at `GET /` listing the live canvases: slug, age and link. It
+  never redirects, is `no-store`, and shows only what a visitor could already follow.
+- Attached registrations are **leases** (30 s by default, renewed every 10 s). A session
+  that dies without unregistering — `kill -9`, closed terminal — is reaped instead of
+  being forwarded to forever. Configurable through `GENTLE_CANVAS_LAN_LEASE_TTL_MS` and
+  `GENTLE_CANVAS_LAN_LEASE_RENEW_MS`.
+- A busy endpoint now reports **why**: the error code, the address, and the Pi process
+  that owns it, instead of "check the configured address and port".
+- `/canvas-lan:status` reports the session's role (owner or client of a given pid), how
+  many canvases are live, and warns when the ownership record could not be published.
+- A client session refuses `/canvas-lan:setup`: the endpoint belongs to the owning
+  process, so changing the port there would create a second truth about one machine.
+- A dead local canvas detaches a client's registration immediately instead of leaving a
+  link that no longer works, and a failed lease renewal after two misses drops the dead
+  registration and tries to take the endpoint over.
+- Fixed: wiring the discovery record made the test suites write into and delete the
+  developer's real configuration; every suite now injects a temporary path.
+
 ## [0.1.3] - 2026-12-03
 
 - Opening a design starts the LAN proxy even after `/canvas-lan:stop`.

@@ -25,6 +25,10 @@ function fixture(options = {}) {
   // Mirrors the real controller: no link once nothing is registered.
   const state = () => ({
     running,
+    role: running ? 'owner' : null,
+    ownerPid: null,
+    canvases: running && canvas ? 1 : 0,
+    published: true,
     localUrl: canvas ? local : null,
     lanUrl: running && canvas ? 'http://192.168.1.20:34316/abcdefghijklmnop/d/demo/' : null,
     shortUrl: running && canvas ? 'http://192.168.1.20:34316/s/0123456789abcdef' : null,
@@ -713,5 +717,83 @@ test('a failed open names the bind failure and retires the previous link', async
   assert.match(text, /192\.168\.1\.20:34316/);
   assert.match(text, /pid 4242/);
   assert.doesNotMatch(text, /Check the configured address and port/, 'the generic sentence is gone');
+  await f.emit('session_shutdown');
+});
+
+test('status reports the ownership role a second session needs', async () => {
+  const clientState = () => ({
+    running: true, role: 'client', ownerPid: 4242, canvases: null, published: false,
+    localUrl: url, lanUrl: 'http://192.168.1.20:34316/abcdefghijklmnop/d/demo/',
+    shortUrl: 'http://192.168.1.20:34316/s/0123456789abcdef',
+  });
+  const asClient = fixture({
+    tuiMode: true,
+    makeController: () => ({
+      status: clientState, async openCanvas() { return clientState(); },
+      async checkCanvas() { return true; }, clearCanvas() {}, async shutdown() {},
+    }),
+  });
+  await asClient.emit('session_start');
+  await asClient.emit('tool_result', { toolName: 'gentle_design', details: { url }, content: [] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await asClient.commands.get('canvas-lan:status').handler('', asClient.ctx);
+  assert.match(asClient.entries.at(-1).data.lines.join('\n'), /role: client of Pi pid 4242/);
+
+  const owned = fixture({ tuiMode: true });
+  await owned.emit('session_start');
+  await owned.emit('tool_result', { toolName: 'gentle_design', details: { url }, content: [] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await owned.commands.get('canvas-lan:status').handler('', owned.ctx);
+  const ownedReadout = owned.entries.at(-1).data.lines.join('\n');
+  assert.match(ownedReadout, /role: owner of 192\.168\.1\.20:34316, 1 live canvas\./);
+  assert.doesNotMatch(ownedReadout, /could not be written/);
+  await asClient.emit('session_shutdown');
+  await owned.emit('session_shutdown');
+});
+
+test('status warns when the ownership record could not be published', async () => {
+  const unpublished = () => ({
+    running: true, role: 'owner', ownerPid: null, canvases: 0, published: false,
+    localUrl: url, lanUrl: 'http://192.168.1.20:34316/abcdefghijklmnop/d/demo/',
+    shortUrl: 'http://192.168.1.20:34316/s/0123456789abcdef',
+  });
+  const f = fixture({
+    tuiMode: true,
+    makeController: () => ({
+      status: unpublished, async openCanvas() { return unpublished(); },
+      async checkCanvas() { return true; }, clearCanvas() {}, async shutdown() {},
+    }),
+  });
+  await f.emit('session_start');
+  await f.emit('tool_result', { toolName: 'gentle_design', details: { url }, content: [] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await f.commands.get('canvas-lan:status').handler('', f.ctx);
+  assert.match(f.entries.at(-1).data.lines.join('\n'),
+    /warning: the ownership record could not be written, so other sessions cannot attach/,
+    'an owner that cannot be discovered says so instead of looking healthy');
+  await f.emit('session_shutdown');
+});
+
+test('a client session refuses a settings change instead of creating a second truth', async () => {
+  const clientState = () => ({
+    running: true, role: 'client', ownerPid: 4242, canvases: null, published: false,
+    localUrl: url, lanUrl: 'http://192.168.1.20:34316/abcdefghijklmnop/d/demo/',
+    shortUrl: 'http://192.168.1.20:34316/s/0123456789abcdef',
+  });
+  const f = fixture({
+    inputResponses: ['192.168.1.20', '19000', ''],
+    makeController: () => ({
+      status: clientState, async openCanvas() { return clientState(); },
+      async checkCanvas() { return true; }, clearCanvas() {}, async stop() {}, async shutdown() {},
+    }),
+  });
+  await f.emit('session_start');
+  await f.emit('tool_result', { toolName: 'gentle_design', details: { url }, content: [] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await f.commands.get('canvas-lan:setup').handler('', f.ctx);
+  const [text, level] = f.notices.at(-1);
+  assert.equal(level, 'error');
+  assert.match(text, /cannot change from this session/);
+  assert.match(text, /client of the Pi process that owns the endpoint/);
   await f.emit('session_shutdown');
 });

@@ -7,9 +7,11 @@ configuration and no socket until `start()` is called.
 ## Interface
 
 ```js
-const proxy = createCanvasProxy({ host, port, publicOrigin, shortCode?,
+const proxy = createCanvasProxy({ host, port, publicOrigin,
   maxBodyBytes?, maxConnections?, failureLimit?, failureWindowMs? });
-proxy.setTarget({ origin, token, url? });
+proxy.setTarget({ origin, token, url? }, code?);
+proxy.addGuest({ canvasId, instanceId, code, origin, token, url? });
+proxy.removeGuest(token);
 const actualPort = await proxy.start();
 await proxy.stop();
 ```
@@ -25,9 +27,21 @@ and tokens match `[A-Za-z0-9_-]{16,128}`. Invalid descriptors throw
 `Invalid canvas target`. Changing the target, or setting `null`, closes active
 streams; an equivalent registration leaves them running.
 
-When `shortCode` is configured, `GET /s/<shortCode>` answers `302` to the registered
-canvas path without reaching upstream. A missing or wrong code is `404`, no target is
-`502`, and only `GET` redirects.
+When a code is supplied with a registration, `GET /s/<code>` answers `302` to that
+registration's canvas path without reaching upstream. **Codes are per registration**, so
+two live canvases keep two links: a code is stable while its registration lives and is
+released when it is replaced, revoked or reaped. A missing or unknown code is `404`, no
+owner canvas is `502`, and only `GET` redirects.
+
+`GET /` answers a plain-text index of the live canvases — slug, age and short link —
+with `cache-control: no-store`. It never redirects, it obeys the same `Host` gate as
+every other request, and it shows only what a visitor could already follow: never the
+upstream token and never anything about the control plane.
+
+Forwarding selects its target by the token in the first path segment, so one listener
+serves every registered canvas. The owner's own registration (`setTarget`) and the ones
+attached by sibling sessions (`addGuest`) live in the same routing table, and a guest
+can never take the owner's token.
 
 ## Request boundary
 

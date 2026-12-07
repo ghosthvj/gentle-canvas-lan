@@ -250,6 +250,13 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
   // Persist the collected values once, then rebuild the proxy so the new endpoint binds.
   const saveSetup = async (ctx, values) => {
     if (!values) return showNotice(ctx, 'LAN setup cancelled; nothing changed.');
+    // The endpoint belongs to whoever owns it. A client changing the port here
+    // would not move that endpoint, it would create a second truth about one
+    // machine, so the change has to happen in the owning session.
+    const currentRole = controller?.status().role;
+    if (currentRole === 'client') {
+      return showNotice(ctx, 'Canvas LAN settings cannot change from this session: it is a client of the Pi process that owns the endpoint. Run /canvas-lan:setup there.', 'error');
+    }
     let next;
     try {
       // A hostname origin must at least resolve before anything is persisted;
@@ -277,8 +284,12 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
         const instance = await getController();
         await instance.stop();
         await instance.openCanvas(previous);
-      } catch {
-        // An invalid effective configuration is reported by the next command.
+      } catch (error) {
+        // The settings are already saved, so report the failure of the new
+        // endpoint instead of leaving the user with a silent stop.
+        clearLinks();
+        showNotice(ctx, describeError(error, 'restart the proxy on the new endpoint'), 'error');
+        return;
       }
     }
     const overrides = ['GENTLE_CANVAS_LAN_IP', 'GENTLE_CANVAS_LAN_PORT', 'GENTLE_CANVAS_LAN_PUBLIC_ORIGIN']
@@ -363,6 +374,17 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
     }
     const state = controller ? await liveState(controller) : { running: false };
     if (controller) report(ctx, state, false);
+    // Who owns the endpoint is the first thing a second session needs to know.
+    if (state.role === 'client') {
+      lines.push(`Canvas LAN role: client of Pi pid ${state.ownerPid ?? 'unknown'} (this session owns no listener).`);
+    } else if (state.role === 'owner') {
+      const live = typeof state.canvases === 'number'
+        ? `, ${state.canvases} live canvas${state.canvases === 1 ? '' : 'es'}` : '';
+      lines.push(`Canvas LAN role: owner of ${config.host}:${config.port}${live}.`);
+    }
+    if (state.running && state.role === 'owner' && state.published === false) {
+      lines.push('Canvas LAN warning: the ownership record could not be written, so other sessions cannot attach.');
+    }
     lines.push(state.running
       ? state.lanUrl ? `Canvas LAN: ${state.lanUrl}` : 'Canvas LAN proxy running. Open a design to get its URL.'
       : 'Canvas LAN proxy is not running. Use /canvas-lan:start to enable it.');
@@ -370,9 +392,12 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
   });
   command('canvas-lan:stop', 'Stop the LAN proxy until a design opens or you start it', async ctx => {
     clearLinks();
+    const wasClient = controller?.status().role === 'client';
     if (controller) await controller.stop();
     else await (await getController()).stop();
-    showNotice(ctx, 'Canvas LAN proxy stopped. Open a design or run /canvas-lan:start.');
+    showNotice(ctx, wasClient
+      ? 'Canvas LAN stopped for this session. The owner keeps serving its own canvas.'
+      : 'Canvas LAN proxy stopped. Open a design or run /canvas-lan:start.');
   });
   pi.on('tool_result', async (event, ctx) => {
     if (closed || event.toolName !== 'gentle_design' || event.isError) return;
