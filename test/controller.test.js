@@ -6,11 +6,17 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createController } from '../src/controller.js';
-import { writeDiscovery } from '../src/discovery.js';
+import { probeOwner, readDiscovery, writeDiscovery } from '../src/discovery.js';
 
 const token = 'abcdefghijklmnop';
 const url = `http://127.0.0.1:40123/${token}/d/demo/?view=1`;
 const config = { host: '127.0.0.1', port: 0, publicOrigin: 'http://canvas.test:34316' };
+
+async function scratch(t, label) {
+  const dir = await mkdtemp(join(tmpdir(), `canvas-lan-${label}-`));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return { dir, path: join(dir, 'lan-proxy.json') };
+}
 
 function fake(start = async () => {}) {
   const calls = { starts: 0, stops: 0, targets: [] };
@@ -22,9 +28,10 @@ function fake(start = async () => {}) {
   }) };
 }
 
-test('register starts lazily; rotates target and preserves selected path on fixed listener', async () => {
+test('register starts lazily; rotates target and preserves selected path on fixed listener', async t => {
+  const { path } = await scratch(t, 'rotate');
   const f = fake();
-  const c = createController({ config, createProxy: f.createProxy });
+  const c = createController({ config, createProxy: f.createProxy, discoveryPath: path });
   assert.equal(c.status().running, false);
   assert.equal(f.calls.starts, 0);
   const first = await c.openCanvas(url);
@@ -45,13 +52,15 @@ test('register starts lazily; rotates target and preserves selected path on fixe
   await c.shutdown();
 });
 
-test('checkCanvas keeps a live registration and clears a dead one', async () => {
+test('checkCanvas keeps a live registration and clears a dead one', async t => {
+  const { path } = await scratch(t, 'probe');
   const f = fake();
   const probed = [];
   const c = createController({
     config,
     createProxy: f.createProxy,
     probeCanvas: async url => { probed.push(url); return probed.length === 1; },
+    discoveryPath: path,
   });
   assert.equal(await c.checkCanvas(), false, 'nothing registered to probe');
   assert.deepEqual(probed, []);
@@ -67,9 +76,10 @@ test('checkCanvas keeps a live registration and clears a dead one', async () => 
   await c.shutdown();
 });
 
-test('explicit stop disables automatic start until explicit start; shutdown is terminal', async () => {
+test('explicit stop disables automatic start until explicit start; shutdown is terminal', async t => {
+  const { path } = await scratch(t, 'stop');
   const f = fake();
-  const c = createController({ config, createProxy: f.createProxy });
+  const c = createController({ config, createProxy: f.createProxy, discoveryPath: path });
   await c.openCanvas(url);
   await c.stop();
   await c.stop();
@@ -83,13 +93,14 @@ test('explicit stop disables automatic start until explicit start; shutdown is t
   assert.equal(c.status().localUrl, null);
 });
 
-test('concurrent starts share one listener and stop cancels a pending start', async () => {
+test('concurrent starts share one listener and stop cancels a pending start', async t => {
+  const { path } = await scratch(t, 'race');
   let release;
   let entered;
   const started = new Promise(resolve => { entered = resolve; });
   const gate = new Promise(resolve => { release = resolve; });
   const f = fake(async () => { entered(); await gate; });
-  const c = createController({ config, createProxy: f.createProxy });
+  const c = createController({ config, createProxy: f.createProxy, discoveryPath: path });
   const a = c.start();
   const b = c.start();
   await started;
@@ -118,9 +129,10 @@ test('real occupied port fails without stealing it; later explicit start can rec
   await c.shutdown();
 });
 
-test('no short link is advertised while no canvas is registered', async () => {
+test('no short link is advertised while no canvas is registered', async t => {
+  const { path } = await scratch(t, 'short');
   const f = fake();
-  const c = createController({ config, createProxy: f.createProxy });
+  const c = createController({ config, createProxy: f.createProxy, discoveryPath: path });
   const running = await c.start();
   assert.equal(running.running, true);
   assert.equal(running.shortUrl, null, 'the shortcut needs a canvas to redirect to');
@@ -130,7 +142,7 @@ test('no short link is advertised while no canvas is registered', async () => {
   await c.shutdown();
 });
 
-test('a busy endpoint is classified with the recorded owner', async t => {
+test('an answering recorded owner takes the session as its client', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'canvas-lan-busy-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'lan-proxy.json');
@@ -148,17 +160,15 @@ test('a busy endpoint is classified with the recorded owner', async t => {
     probeRecord: async record => { probed.push(record.pid); return true; },
   });
   t.after(async () => { await c.shutdown(); if (occupied.listening) await new Promise(r => occupied.close(r)); });
-  await assert.rejects(c.start(), error => {
-    assert.equal(error.name, 'EndpointBusyError');
-    assert.equal(error.code, 'EADDRINUSE', 'the bind contract callers assert on is preserved');
-    assert.equal(error.address, `127.0.0.1:${port}`);
-    assert.deepEqual(error.owner, { pid: process.pid, alive: true, answers: true });
-    return true;
-  });
-  assert.deepEqual(probed, [process.pid]);
-  assert.equal(c.status().running, false);
-  assert.equal(c.status().role, null);
+  // An owner that answers its control plane takes this session as a client:
+  // the busy endpoint stops being a failure and becomes a route. The record
+  // matching the endpoint plus a positive probe is the attach signal.
+  const attached = await c.start();
+  assert.equal(attached.running, true, 'an answered probe is never presented as a failure');
+  assert.equal(attached.role, 'client');
+  assert.deepEqual(probed, [process.pid], 'the owner is probed exactly once');
   assert.equal(occupied.listening, true, 'the foreign listener is never stolen');
+  assert.equal((await readDiscovery(path))?.instanceId, 'instance-aaaaaaaa', 'the client never writes the record');
 });
 
 test('a record describing another endpoint never claims the occupied port', async t => {
@@ -223,4 +233,163 @@ test('a record for a different address never classifies the endpoint', async t =
   });
   assert.equal(probed, 0);
   assert.equal(occupied.listening, true);
+});
+
+const lanRequest = (port, path, headers = {}) => new Promise((resolve, reject) => {
+  const req = http.request({ host: '127.0.0.1', port, path, method: 'GET',
+    headers: { host: 'canvas.test:34316', ...headers } }, res => {
+    res.setEncoding('utf8');
+    let body = '';
+    res.on('data', chunk => { body += chunk; });
+    res.on('error', reject);
+    res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+  });
+  req.on('error', reject);
+  req.end();
+});
+
+const ownerCanvasToken = 'yabajDuaisDhadnm';
+const ownerCanvas = 'http://127.0.0.1:40223/yabajDuaisDhadnm/d/demo/?view=1';
+const clientCanvasToken = 'z'.repeat(32);
+const clientCanvasUrl = `http://127.0.0.1:40224/${clientCanvasToken}/?view=2`;
+const listenUpstream = async handler => {
+  const upstream = http.createServer(handler);
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  return [upstream, `http://127.0.0.1:${upstream.address().port}`];
+};
+const closeUpstream = async upstream => {
+  if (upstream.listening) await new Promise(resolve => {
+    upstream.close(resolve);
+    upstream.closeAllConnections();
+  });
+};
+
+// A real two-listener setup: the owner session holds the LAN endpoint while a
+// second controller attaches through the published record and its control plane.
+test('an owner publishes the discovery record and withdraws it on stop', async t => {
+  const { path } = await scratch(t, 'publish');
+  const c = createController({ config, discoveryPath: path });
+  const started = await c.start();
+  assert.equal(started.running, true);
+  assert.equal(started.role, 'owner');
+  assert.equal(started.lanUrl, null);
+  const record = await readDiscovery(path);
+  assert.equal(record.version, 1);
+  assert.match(record.instanceId, /^[A-Za-z0-9_-]{8,128}$/);
+  assert.equal(record.pid, process.pid);
+  assert.equal(record.ip, '127.0.0.1');
+  assert.equal(record.port, started.port);
+  assert.equal(typeof record.controlPort, 'number');
+  assert.notEqual(record.controlPort, started.port, 'the control plane has its own port');
+  assert.match(record.secret, /^[A-Za-z0-9_-]{32,128}$/);
+  assert.match(record.startedAt, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(await probeOwner(record), true, 'the real control plane answers its own probe');
+
+  // Control routes are unreachable on the configured LAN endpoint no matter
+  // what the caller sends there, guard secret included: /health is not a data
+  // plane route, and with no canvas registered the documented page answers.
+  const lanHealth = await lanRequest(started.port, '/health', { authorization: `Bearer ${record.secret}` });
+  assert.equal(lanHealth.status, 502);
+  assert.match(lanHealth.headers['content-type'], /text\/html/, 'the data plane answered, not the control plane');
+  for (const word of ['instanceId', JSON.stringify({})]) {
+    assert.doesNotMatch(lanHealth.body, new RegExp(word), 'no control payload leaks on the LAN address');
+  }
+
+  await c.stop();
+  assert.equal(await readDiscovery(path), null, 'the owner withdraws its record on stop');
+  assert.equal(await probeOwner(record), false, 'the control listener is closed with the endpoint');
+  const reuse = http.createServer();
+  reuse.listen(started.port, '127.0.0.1');
+  await once(reuse, 'listening');
+  await closeUpstream(reuse);
+});
+
+test('a second session attaches through the live owner and both canvases serve', async t => {
+  const { path } = await scratch(t, 'attach');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const owner = createController({
+    config, discoveryPath: path,
+  });
+  t.after(() => owner.shutdown());
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  assert.equal(opened.role, 'owner');
+  assert.equal(await probeOwner(await readDiscovery(path)), true);
+  // With a canvas registered the LAN data plane keeps rejecting control routes
+  // exactly as it rejects every other unknown path.
+  const secretProbe = await readDiscovery(path);
+  const lanHealth = await lanRequest(opened.port, '/health', { authorization: `Bearer ${secretProbe.secret}` });
+  assert.deepEqual({ status: lanHealth.status, body: lanHealth.body }, { status: 404, body: 'Not Found\n' });
+  const lanPort = opened.port;
+  const code = opened.shortUrl.split('/s/')[1];
+
+  const client = createController({
+    config: { ...config, port: opened.port }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  const attached = await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+  assert.equal(attached.running, true, 'a live sibling is never presented as a failure');
+  assert.equal(attached.role, 'client');
+  assert.equal(attached.localUrl, `${clientOrigin}/${clientCanvasToken}/?view=2`);
+  assert.equal(attached.lanUrl, `http://canvas.test:34316/${clientCanvasToken}/?view=2`);
+  assert.equal(attached.shortUrl, `http://canvas.test:34316/s/${code}`);
+
+  const guestPage = await lanRequest(lanPort, `/${clientCanvasToken}/?view=2`);
+  assert.equal(guestPage.status, 200);
+  assert.equal(guestPage.body, 'client-canvas', 'the client canvas forwards through the owner');
+  const ownerPage = await lanRequest(lanPort, `/${ownerCanvasToken}/d/demo/?view=1`);
+  assert.equal(ownerPage.body, 'owner-canvas', "attaching never displaces the owner's own canvas");
+  const shorts = await lanRequest(lanPort, `/s/${code}`);
+  assert.equal(shorts.status, 302);
+  assert.equal(shorts.headers.location, `http://canvas.test:34316/${clientCanvasToken}/?view=2`,
+    'the single short code follows the most recent registration');
+  assert.equal((await lanRequest(lanPort, '/s/wrongwrongwrongwron')).status, 404);
+
+  // Client stop unregisters and leaves the owner completely alive.
+  const record = await readDiscovery(path);
+  await client.stop();
+  assert.equal(await probeOwner(record), true, 'the owner control plane survives a client stop');
+  assert.equal((await readDiscovery(path))?.instanceId, record.instanceId, 'the owner record keeps its file');
+  assert.deepEqual({ running: (await owner.status()).running, role: (await owner.status()).role },
+    { running: true, role: 'owner' });
+  assert.equal((await lanRequest(lanPort, `/${clientCanvasToken}/?view=2`)).status, 404,
+    'the detached client canvas is no longer forwarded');
+  assert.equal((await lanRequest(lanPort, `/${ownerCanvasToken}/d/demo/?view=1`)).body, 'owner-canvas');
+  assert.equal((await client.status()).running, false);
+
+  // A fresh design open re-attaches without user action (enabled opens are how
+  // the extension opens a design after a stop).
+  const again = await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=3`, { enable: true });
+  assert.equal(again.role, 'client');
+  assert.equal(again.lanUrl, `http://canvas.test:34316/${clientCanvasToken}/?view=3`);
+  assert.equal((await lanRequest(lanPort, `/${clientCanvasToken}/?view=3`)).body, 'client-canvas');
+});
+
+test('a record without a live owner never attaches and keeps the classified failure', async t => {
+  const { path } = await scratch(t, 'stale');
+  const occupied = http.createServer();
+  occupied.listen(0, '127.0.0.1');
+  await once(occupied, 'listening');
+  const port = occupied.address().port;
+  await writeDiscovery(path, {
+    instanceId: 'instance-deaddddd', pid: 42424242, ip: '127.0.0.1', port,
+    controlPort: 41237, secret: 's'.repeat(43),
+  });
+  let probed = 0;
+  const c = createController({
+    config: { ...config, port }, discoveryPath: path,
+    probeRecord: async () => { probed++; return true; },
+  });
+  t.after(async () => { await c.shutdown(); if (occupied.listening) await new Promise(r => occupied.close(r)); });
+  await assert.rejects(c.openCanvas(url), error => {
+    assert.equal(error.name, 'EndpointBusyError');
+    assert.deepEqual(error.owner, { pid: 42424242, alive: false, answers: false },
+      'a dead pid is never treated as a live owner');
+    return true;
+  });
+  assert.equal(c.status().role, null);
+  assert.equal(c.status().running, false);
 });

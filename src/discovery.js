@@ -7,8 +7,8 @@ import { homedir } from 'node:os';
 // control port decides where a probe connects, and the secret decides what the
 // owner accepts.
 const VERSION = 1;
-const INSTANCE_ID = /^[A-Za-z0-9_-]{8,128}$/;
-const SECRET = /^[A-Za-z0-9_-]{32,128}$/;
+export const INSTANCE_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
+export const SECRET_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 const PROBE_TIMEOUT_MS = 1000;
 
 export const defaultDiscoveryPath = (env = process.env) =>
@@ -22,8 +22,8 @@ const normalize = value => {
   for (const key of ['port', 'controlPort']) {
     if (!Number.isInteger(value[key]) || value[key] < 1 || value[key] > 65535) return null;
   }
-  if (typeof value.instanceId !== 'string' || !INSTANCE_ID.test(value.instanceId)) return null;
-  if (typeof value.secret !== 'string' || !SECRET.test(value.secret)) return null;
+  if (typeof value.instanceId !== 'string' || !INSTANCE_ID_PATTERN.test(value.instanceId)) return null;
+  if (typeof value.secret !== 'string' || !SECRET_PATTERN.test(value.secret)) return null;
   return Object.freeze({
     version: VERSION,
     instanceId: value.instanceId,

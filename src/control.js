@@ -1,0 +1,285 @@
+import http from 'node:http';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { parseCanvasUrl } from './config.js';
+import { INSTANCE_ID_PATTERN, SECRET_PATTERN } from './discovery.js';
+
+// Plain statuses with no explanation, the same posture as the data plane: the
+// control surface is secret-authenticated, so any detail in a rejection body
+// would only help a caller learn the endpoint from which it was rejected.
+const errors = {
+  400: 'Bad Request\n', 403: 'Forbidden\n', 404: 'Not Found\n',
+  409: 'Conflict\n', 413: 'Payload Too Large\n', 421: 'Misdirected Request\n',
+  429: 'Too Many Requests\n', 500: 'Internal Server Error\n',
+};
+
+export class RegistrationError extends Error {
+  constructor(status) {
+    super('Registration rejected.');
+    this.name = 'RegistrationError';
+    this.status = status;
+  }
+}
+
+/**
+ * The control plane is the loopback socket where sibling sessions discover the
+ * owner: `GET /health`, `POST /register`, `POST /unregister`, all behind the
+ * discovery record's secret. It is bound exclusively to `127.0.0.1:0`, so a
+ * register endpoint is unreachable from the LAN by construction.
+ *
+ * `admit`/`release` wire registrations into the data plane (the proxy registry),
+ * and `taken` reserves a token the owner already serves — attaching must never
+ * displace the owner's own canvas, and the book never overrides the proxy.
+ */
+export function createControlPlane({
+  secret, instanceId, shortCode, publicOrigin,
+  maxRegistrations = 16, maxBodyBytes = 8192, maxConnections = 16,
+  failureLimit = 30, failureWindowMs = 60000, requestTimeoutMs = 5000,
+  admit = () => {}, release = () => {}, taken = () => false,
+}) {
+  if (typeof secret !== 'string' || !SECRET_PATTERN.test(secret)) {
+    throw new Error('Invalid control plane secret');
+  }
+  if (typeof instanceId !== 'string' || !INSTANCE_ID_PATTERN.test(instanceId)) {
+    throw new Error('Invalid control plane instance');
+  }
+  if (typeof shortCode !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(shortCode)) {
+    throw new Error('Invalid short code');
+  }
+  const external = new URL(publicOrigin);
+  if (!['http:', 'https:'].includes(external.protocol) || external.origin !== publicOrigin) {
+    throw new Error('Invalid public origin');
+  }
+  for (const [name, value] of [['maxRegistrations', maxRegistrations], ['maxBodyBytes', maxBodyBytes],
+    ['maxConnections', maxConnections], ['failureLimit', failureLimit],
+    ['failureWindowMs', failureWindowMs], ['requestTimeoutMs', requestTimeoutMs]]) {
+    if (!Number.isInteger(value) || value < 1) throw new Error(`Invalid ${name}`);
+  }
+
+  // The book is the single registry of guest canvases; the proxy holds the very
+  // same entry objects via `admit`, so forwarding and bookkeeping cannot drift.
+  const book = new Map();
+  const register = (url, instance) => {
+    if (typeof url !== 'string' || typeof instance !== 'string' || !INSTANCE_ID_PATTERN.test(instance)) {
+      throw new RegistrationError(400);
+    }
+    let parsed;
+    try { parsed = parseCanvasUrl(url); } catch (error) {
+      if (error instanceof TypeError) throw new RegistrationError(400);
+      throw error;
+    }
+    const entries = [...book.values()];
+    const mine = entries.find(entry => entry.instanceId === instance);
+    if (entries.some(entry => entry.instanceId !== instance && (entry.token === parsed.token || entry.url === parsed.url))) {
+      throw new RegistrationError(409);
+    }
+    if (taken(parsed.token) && (!mine || mine.token !== parsed.token)) {
+      throw new RegistrationError(409);
+    }
+    if (!mine && book.size >= maxRegistrations) {
+      throw new RegistrationError(429);
+    }
+    const location = new URL(parsed.url);
+    const entry = Object.freeze({
+      canvasId: randomUUID(), instanceId: instance,
+      url: parsed.url, origin: parsed.origin, token: parsed.token,
+      path: `${location.pathname}${location.search}`,
+    });
+    if (mine) {
+      book.delete(mine.token);
+      release(mine);
+    }
+    admit(entry);
+    book.set(entry.token, entry);
+    return entry;
+  };
+  const unregister = (canvasId, instance) => {
+    if (typeof canvasId !== 'string' || typeof instance !== 'string') return false;
+    const entry = [...book.values()].find(candidate =>
+      candidate.canvasId === canvasId && candidate.instanceId === instance);
+    if (!entry) return false;
+    book.delete(entry.token);
+    release(entry);
+    return true;
+  };
+  const entries = () => [...book.values()];
+
+  const boundPort = { current: null };
+  const sockets = new Set();
+  const failures = new Map();
+  // Expire failure buckets so a corrected caller recovers without a restart.
+  const sweeper = setInterval(() => {
+    const now = Date.now();
+    for (const [key, bucket] of failures) {
+      if (now - bucket.start >= failureWindowMs) failures.delete(key);
+    }
+  }, Math.min(60000, failureWindowMs));
+  sweeper.unref();
+  const server = http.createServer(handler);
+  server.on('connection', socket => {
+    // Beyond the cap a socket is destroyed before request handling, matching
+    // the data plane's connection discipline.
+    if (sockets.size >= maxConnections) {
+      socket.destroy();
+      return;
+    }
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+
+  async function handler(req, res) {
+    const timer = setTimeout(() => req.destroy(), requestTimeoutMs);
+    timer.unref();
+    const settle = () => clearTimeout(timer);
+    res.on('finish', settle);
+    res.on('close', settle);
+    const respond = (status, payload) => {
+      if (res.destroyed || res.headersSent) return;
+      res.writeHead(status, {
+        'content-type': typeof payload === 'string' ? 'text/plain; charset=utf-8' : 'application/json',
+        'cache-control': 'no-store',
+      });
+      res.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
+    };
+    const fail = (status, counted = false) => {
+      if (res.destroyed || res.headersSent) return req.resume();
+      let responseStatus = status;
+      // Capability guesses (wrong host, secret or route) count per address
+      // like the data plane; legitimate requests are never converted to 429.
+      if (counted) {
+        const address = req.socket.remoteAddress ?? 'unknown';
+        const now = Date.now();
+        let bucket = failures.get(address);
+        if (!bucket || now - bucket.start >= failureWindowMs) {
+          bucket = { start: now, count: 0 };
+          failures.set(address, bucket);
+        }
+        bucket.count += 1;
+        if (bucket.count > failureLimit) responseStatus = 429;
+      }
+      respond(responseStatus, errors[responseStatus] ?? 'Rejected\n');
+      req.resume();
+    };
+    if (req.headers.host !== `127.0.0.1:${boundPort.current}`) return fail(421, true);
+    const provided = Buffer.from(String(req.headers.authorization ?? ''), 'utf8');
+    const expected = Buffer.from(`Bearer ${secret}`, 'utf8');
+    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+      return fail(403, true);
+    }
+    const route = `${req.method} ${req.url}`;
+    if (route === 'GET /health') return respond(200, { instanceId });
+    if (route !== 'POST /register' && route !== 'POST /unregister') return fail(404, true);
+
+    const declared = Number.parseInt(req.headers['content-length'] ?? '', 10);
+    if (Number.isInteger(declared) && declared > maxBodyBytes) return fail(413);
+    const chunks = [];
+    let received = 0;
+    let rejected = false;
+    const failure = () => { rejected = true; fail(413); };
+    req.on('data', chunk => {
+      received += chunk.length;
+      if (received > maxBodyBytes) return failure();
+      chunks.push(chunk);
+    });
+    req.on('error', failure);
+    await new Promise(resolve => {
+      req.on('end', resolve);
+      req.resume();
+    });
+    if (rejected) return;
+    let payload;
+    try {
+      payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      return fail(400);
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return fail(400);
+    try {
+      if (route === 'POST /register') {
+        // The register answer is the one place URLs are returned on purpose: an
+        // authenticated session needs the owner's link to build its own. Every
+        // rejection path stays an unexplained plain status instead.
+        const entry = register(payload.url, payload.instanceId);
+        return respond(200, {
+          canvasId: entry.canvasId, token: entry.token,
+          lanUrl: `${publicOrigin}${entry.path}`,
+          shortUrl: `${publicOrigin}/s/${shortCode}`,
+        });
+      }
+      unregister(payload.canvasId, payload.instanceId);
+      return respond(200, { ok: true });
+    } catch (error) {
+      if (error instanceof RegistrationError) return fail(error.status);
+      if (error instanceof TypeError) return fail(400);
+      return fail(500);
+    }
+  }
+
+  return {
+    get port() { return boundPort.current; },
+    get address() { return server.address()?.address ?? null; },
+    entries,
+    async start() {
+      if (server.listening) return boundPort.current;
+      await new Promise((resolve, reject) => {
+        const onError = error => { server.off('listening', onListening); reject(error); };
+        const onListening = () => { server.off('error', onError); resolve(); };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        // Loopback only, always ephemeral: the control plane is never bound to
+        // the configured LAN endpoint and never competes for its port.
+        server.listen(0, '127.0.0.1');
+      });
+      boundPort.current = server.address().port;
+      return boundPort.current;
+    },
+    async stop() {
+      clearInterval(sweeper);
+      const closed = new Promise(resolve => server.close(resolve));
+      for (const socket of sockets) socket.destroy();
+      await closed;
+      boundPort.current = null;
+    },
+  };
+}
+
+/**
+ * Client side of the control plane: ask the recorded owner to host a canvas.
+ * The answer is validated so a malformed owner response never becomes a link.
+ */
+export async function registerCanvas(record, url, instanceId, { fetchImpl = fetch, timeoutMs = 2000 } = {}) {
+  if (!record || typeof url !== 'string') throw new TypeError('Control registration needs a record and a canvas URL.');
+  const response = await fetchImpl(`http://127.0.0.1:${record.controlPort}/register`, {
+    method: 'POST', redirect: 'error',
+    headers: { authorization: `Bearer ${record.secret}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ url, instanceId }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) {
+    try { await response.body?.cancel(); } catch {}
+    throw new Error('Control registration was rejected.');
+  }
+  const body = await response.json().catch(() => null);
+  const token = new URL(url).pathname.split('/')[1];
+  if (!body || body.token !== token || typeof body.canvasId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.canvasId) ||
+      typeof body.lanUrl !== 'string' || typeof body.shortUrl !== 'string') {
+    throw new Error('Control registration was malformed.');
+  }
+  return { canvasId: body.canvasId, token: body.token, lanUrl: body.lanUrl, shortUrl: body.shortUrl };
+}
+
+export async function unregisterCanvas(record, canvasId, instanceId, { fetchImpl = fetch, timeoutMs = 2000 } = {}) {
+  if (!record || typeof canvasId !== 'string') return false;
+  try {
+    const response = await fetchImpl(`http://127.0.0.1:${record.controlPort}/unregister`, {
+      method: 'POST', redirect: 'error',
+      headers: { authorization: `Bearer ${record.secret}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ canvasId, instanceId }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    try { await response.body?.cancel(); } catch {}
+    return response.ok;
+  } catch {
+    return false;
+  }
+}

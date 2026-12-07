@@ -112,9 +112,20 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
     throw new Error('Invalid short code');
   }
   let target = null;
+  // Guest canvases registered by sibling sessions (via the control plane). The
+  // owner's own entry stays in `target` and guests never displace it: a binding
+  // with a taken token is refused, not replaced.
+  const guests = new Map();
+  let registrations = 0;
   let boundPort = null;
   const sockets = new Set();
   const active = new Set();
+  // Cancel only the streams forwarding through a given entry, or everything.
+  const cancelActive = entry => {
+    for (const handle of [...active]) {
+      if (!entry || handle.entry === entry) handle.cancel();
+    }
+  };
   const failures = new Map();
   // Expire failure buckets so a corrected peer recovers without a restart.
   const sweeper = setInterval(() => {
@@ -154,13 +165,29 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
       req.resume();
     };
     if (req.headers.host !== external.host) return fail(421);
-    const current = target;
     if (shortCode && safeEqual(req.url ?? '', `/s/${shortCode}`)) {
-      if (!current?.path || req.method !== 'GET') return fail(current ? 404 : 502);
-      res.writeHead(302, { location: `${publicOrigin}${current.path}`, 'cache-control': 'no-store' });
+      // One short code for the whole endpoint follows the most recently
+      // registered canvas with a public path — the documented 0.1.0 behaviour.
+      // Per-canvas codes and the `/` index arrive with the next slice.
+      let newest = target?.path ? target : null;
+      for (const entry of guests.values()) {
+        if (entry.path && (!newest || entry.seq > newest.seq)) newest = entry;
+      }
+      if (!newest?.path || req.method !== 'GET') return fail(target || guests.size ? 404 : 502);
+      res.writeHead(302, { location: `${publicOrigin}${newest.path}`, 'cache-control': 'no-store' });
       return res.end();
     }
-    if (!current) return fail(502);
+    // The forwarding target is chosen by the upstream token in the first path
+    // segment, so every registered canvas is served by the same listener.
+    const candidate = (req.url ?? '').split('?')[0].split('/')[1] ?? '';
+    let current = null;
+    if (target && safeEqual(target.token, candidate)) current = target;
+    else {
+      for (const entry of guests.values()) {
+        if (safeEqual(entry.token, candidate)) { current = entry; break; }
+      }
+    }
+    if (!current) return fail(target || guests.size ? 404 : 502);
     const remainder = remainderFor(req.url, current.token);
     if (remainder === null) return fail(404);
     const origin = req.headers.origin;
@@ -186,14 +213,15 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
       upstream.destroy();
       response?.destroy();
       res.destroy();
-      active.delete(cancel);
+      active.delete(handle);
     };
+    const handle = { entry: current, cancel };
+    active.add(handle);
     const timer = setTimeout(() => {
       fail(502);
       upstream.destroy();
     }, 5000);
     timer.unref();
-    active.add(cancel);
     res.on('close', cancel);
     res.on('error', cancel);
     req.on('aborted', cancel);
@@ -247,9 +275,36 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
     get port() { return boundPort; },
     setTarget(next) {
       const validated = validateTarget(next);
-      if (validated?.origin === target?.origin && validated?.token === target?.token && validated?.path === target?.path) return;
-      target = validated;
-      for (const cancel of active) cancel();
+      if (validated && target && validated.origin === target.origin &&
+          validated.token === target.token && validated.path === target.path) return;
+      const previous = target;
+      target = validated && { ...validated, seq: ++registrations };
+      // Rotation retires the streams of the entry it replaced, not the others.
+      if (previous) cancelActive(previous);
+    },
+    hasTarget(token) {
+      return typeof token === 'string' && (target?.token === token || guests.has(token));
+    },
+    addGuest(entry) {
+      if (!entry || typeof entry !== 'object' || typeof entry.canvasId !== 'string' ||
+          typeof entry.instanceId !== 'string' || typeof entry.url !== 'string') {
+        throw new Error('Invalid canvas registration');
+      }
+      const validated = validateTarget({ origin: entry.origin, token: entry.token, url: entry.url });
+      // The owner's own capability is reserved: a guest with the same token is
+      // refused upstream, so control-plane callers must not admit it here.
+      if (target && safeEqual(target.token, validated.token)) throw new Error('Canvas target is owned');
+      if (guests.has(validated.token)) throw new Error('Canvas target is registered');
+      const stored = Object.freeze({ ...validated, canvasId: entry.canvasId, instanceId: entry.instanceId, seq: ++registrations });
+      guests.set(stored.token, stored);
+      return stored;
+    },
+    removeGuest(token) {
+      const stored = typeof token === 'string' ? guests.get(token) : null;
+      if (!stored) return false;
+      guests.delete(token);
+      cancelActive(stored);
+      return true;
     },
     async start() {
       if (server.listening) return boundPort;
@@ -266,7 +321,7 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
     async stop() {
       clearInterval(sweeper);
       const closed = new Promise(resolve => server.close(resolve));
-      for (const cancel of active) cancel();
+      cancelActive();
       for (const socket of sockets) socket.destroy();
       await closed;
       boundPort = null;
