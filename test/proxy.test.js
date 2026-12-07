@@ -473,3 +473,25 @@ test('guest targets share the listener without displacing the owner canvas', asy
   );
   assert.equal(proxy.removeGuest(registered), false, 'second removal is a no-op');
 });
+
+test('index refusals are counted by the failure bucket without throttling reads', async t => {
+  const proxy = createCanvasProxy({ host: '127.0.0.1', port: 0, publicOrigin, failureLimit: 3 });
+  await proxy.start();
+  t.after(() => proxy.stop());
+  const request = method => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: proxy.port, path: '/', method, headers: { host } }, res => {
+      res.resume();
+      res.on('end', () => resolve({ status: res.statusCode }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  const statuses = [];
+  for (let attempt = 0; attempt < 5; attempt += 1) statuses.push((await request('POST')).status);
+  assert.deepEqual(statuses, [404, 404, 404, 429, 429],
+    'a refused index request counts like any other capability failure');
+  assert.equal((await request('GET')).status, 200,
+    'a legitimate read is never throttled by refusals around it');
+});

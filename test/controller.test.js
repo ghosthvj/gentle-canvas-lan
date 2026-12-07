@@ -708,3 +708,29 @@ test('a record whose pid is dead is withdrawn instead of being trusted', async t
   assert.equal(await readDiscovery(path), null, 'a record whose pid is dead is withdrawn');
   assert.equal(occupied.listening, true, 'the foreign listener is untouched');
 });
+
+test('a client that loses its owner takes the endpoint over after two missed renewals', async t => {
+  const { path } = await scratch(t, 'takeover');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const owner = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const port = opened.port;
+
+  const client = createController({
+    config: { ...config, port, leaseTtlMs: 400, leaseRenewMs: 40 }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  assert.equal((await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`)).role, 'client');
+
+  // The owner disappears without withdrawing this client's registration.
+  await owner.shutdown();
+  await new Promise(resolve => setTimeout(resolve, 500));
+
+  const state = client.status();
+  assert.equal(state.role, 'owner', 'the client takes the endpoint over once the owner is gone');
+  assert.equal((await lanRequest(port, `/${clientCanvasToken}/?view=2`)).status, 200,
+    'its own canvas is served by the listener it now owns');
+});
