@@ -44,6 +44,9 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   let control = null;
   let client = null;
   let lease = null;
+  // Publishing the record is what makes this session discoverable as an owner.
+  // When it fails the session still serves, so the state has to be reportable.
+  let published = false;
   let owning = false;
   let enabled = true;
   let disposed = false;
@@ -65,6 +68,9 @@ export function createController({ config, createProxy = createCanvasProxy, prob
         running: true, enabled: enabled && !disposed,
         role: 'client',
         port: null,
+        ownerPid: client.record?.pid ?? null,
+        canvases: null,
+        published: false,
         localUrl: current?.url ?? null,
         lanUrl: client.lanUrl ?? null,
         shortUrl: client.shortUrl ?? null,
@@ -75,6 +81,9 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       // A session either owns the endpoint or has no LAN access of its own.
       role: owning ? 'owner' : null,
       port: owning ? proxy.port : null,
+      ownerPid: null,
+      canvases: owning && typeof control?.entries === 'function' ? control.entries().length : null,
+      published,
       localUrl: current?.url ?? null,
       lanUrl: owning && local ? `${config.publicOrigin}${local.pathname}${local.search}` : null,
       shortUrl: owning && current ? `${config.publicOrigin}/s/${shortCode}` : null,
@@ -91,10 +100,21 @@ export function createController({ config, createProxy = createCanvasProxy, prob
     if (!attached?.canvasId || !attached.record) return;
     const ttl = config.leaseTtlMs ?? 30000;
     const every = Math.max(25, Math.min(config.leaseRenewMs ?? 10000, Math.floor(ttl / 2)));
+    let misses = 0;
     lease = setInterval(() => {
       void renewCanvas(attached.record, attached.canvasId, instanceId, { fetchImpl })
-        .then(ok => { if (!ok) stopLease(); })
-        .catch(stopLease);
+        .then(ok => ok, () => false)
+        .then(ok => {
+          if (ok) { misses = 0; return; }
+          // Two misses, not one: a single hiccup must not detach a session that
+          // is still attached. Two means the owner is gone.
+          if (++misses < 2) return;
+          stopLease();
+          // Stop advertising a registration nobody renews, then try to take the
+          // endpoint over ourselves — that is the re-resolution S14 requires.
+          client = null;
+          if (enabled && !disposed) void ensure(generation).catch(() => {});
+        });
     }, every);
     lease.unref?.();
   };
@@ -117,6 +137,7 @@ export function createController({ config, createProxy = createCanvasProxy, prob
     const surface = error => { stopFailure ??= error; };
     const nextControl = control;
     control = null;
+    published = false;
     if (nextControl) await nextControl.stop().catch(surface);
     // Remove only our own record; a newer owner must never lose its file.
     await removeDiscovery(discoveryPath, instanceId).catch(() => {});
@@ -193,6 +214,7 @@ export function createController({ config, createProxy = createCanvasProxy, prob
           startedAt: new Date().toISOString(),
         });
         control = nextControl;
+        published = true;
       } catch {
         await nextControl.stop().catch(() => {});
       }
@@ -293,6 +315,13 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       if (registry.current === current) {
         registry.clear();
         proxy?.setTarget(null);
+        // A client's LAN link points at this local canvas. Once the canvas is
+        // known dead, advertising the link is a lie, so detach here instead of
+        // waiting for the owner to reap the lease.
+        if (client && client.registeredUrl === current.url) {
+          stopLease();
+          client = null;
+        }
       }
       return false;
     },
