@@ -225,8 +225,8 @@ test('a request that dies mid-body settles its handler instead of pending foreve
   const { p, admissions } = await plane(t, { requestTimeoutMs: 150 });
   const body = JSON.stringify({ url: canvasUrl, instanceId });
   // A request whose declared length is never completed is destroyed by the
-  // request timeout: no 'end' is ever emitted, yet the handler must exit and
-  // flow the bytes it already received through the ordinary validation.
+  // request timeout: no 'end' is ever emitted. The handler must exit, and a body
+  // that never arrived in full must never be admitted.
   await new Promise((resolve, reject) => {
     const req = http.request({
       host: '127.0.0.1', port: p.port, path: '/register', method: 'POST',
@@ -240,8 +240,8 @@ test('a request that dies mid-body settles its handler instead of pending foreve
     // The declared length is never completed, so only the timeout ends it.
   });
   await new Promise(resolve => setTimeout(resolve, 100));
-  assert.equal(admissions.length, 1, 'the handler exited through its normal flow');
-  assert.equal(p.entries().length, 1);
+  assert.equal(admissions.length, 0, 'a truncated body never registers a canvas');
+  assert.equal(p.entries().length, 0);
   const health = await controlRequest(p.port, '/health', { auth: secret });
   assert.equal(health.status, 200, 'the plane keeps serving after a dead request');
 
@@ -260,8 +260,8 @@ test('a request that dies mid-body settles its handler instead of pending foreve
     req.write(body, () => req.destroy());
   });
   await new Promise(resolve => setTimeout(resolve, 100));
-  assert.equal(admissions.length, 1, 'a reset client never registers a canvas');
-  assert.equal(p.entries().length, 1);
+  assert.equal(admissions.length, 0, 'a reset client never registers a canvas');
+  assert.equal(p.entries().length, 0);
   assert.equal((await controlRequest(p.port, '/health', { auth: secret })).status, 200);
 });
 
