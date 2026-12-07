@@ -86,7 +86,14 @@ export async function writeDiscovery(path, values = {}) {
 
 /** Remove only our own record: a newer owner must never lose its file. */
 export async function removeDiscovery(path, instanceId) {
-  const record = await readDiscovery(path).catch(() => null);
+  // A record that exists but cannot be read (permissions, IO error) is not ours
+  // to destroy: absence here is never proven, so the safe answer is no removal.
+  let record;
+  try {
+    record = await readDiscovery(path);
+  } catch {
+    return false;
+  }
   if (record && record.instanceId !== instanceId) return false;
   try {
     await unlink(path);

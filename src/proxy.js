@@ -173,7 +173,7 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
       for (const entry of guests.values()) {
         if (entry.path && (!newest || entry.seq > newest.seq)) newest = entry;
       }
-      if (!newest?.path || req.method !== 'GET') return fail(target || guests.size ? 404 : 502);
+      if (!newest?.path || req.method !== 'GET') return fail(target ? 404 : 502);
       res.writeHead(302, { location: `${publicOrigin}${newest.path}`, 'cache-control': 'no-store' });
       return res.end();
     }
@@ -187,7 +187,10 @@ export function createCanvasProxy({ host, port, publicOrigin, shortCode, maxBody
         if (safeEqual(entry.token, candidate)) { current = entry; break; }
       }
     }
-    if (!current) return fail(target || guests.size ? 404 : 502);
+    // Which unaddressed answer the endpoint gives depends on the owner's own
+    // slot only: with no owner canvas the browser following the owner's old
+    // link still gets the explained page, whatever guests are attached.
+    if (!current) return fail(target ? 404 : 502);
     const remainder = remainderFor(req.url, current.token);
     if (remainder === null) return fail(404);
     const origin = req.headers.origin;

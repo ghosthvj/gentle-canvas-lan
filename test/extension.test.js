@@ -663,7 +663,7 @@ test('saving a new port keeps the canvas registered for the next start', async t
 
 test('a fresh design open starts LAN after stop, but a status-only design result does not', async () => {
   let starts = 0;
-  const f = fixture({ makeController: ({ config }) => createController({ config,
+  const f = fixture({ makeController: ({ config, discoveryPath }) => createController({ config, discoveryPath,
     createProxy: () => ({ port: 34316, setTarget() {}, async start() { starts++; }, async stop() {} }),
   }) });
   try {

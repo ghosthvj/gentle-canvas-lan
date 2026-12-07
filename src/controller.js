@@ -42,7 +42,6 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   const secret = randomBytes(32).toString('base64url');
   let proxy = null;
   let control = null;
-  let published = false;
   let client = null;
   let owning = false;
   let enabled = true;
@@ -82,23 +81,30 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   };
   // Client detach is best-effort: an owner that already lost this session must
   // not fail the caller's stop, and the lease reaper (next slice) covers the
-  // silent-death case anyway.
+  // silent-death case anyway. Record removal gets the same tolerance: a
+  // directory whose permissions changed under a live session must not cost
+  // the release of the listeners. Listener stops are the opposite: a genuine
+  // stop failure surfaces, but only after every release step has been
+  // attempted, so no earlier failure can strand a listener, a record or a
+  // registration past the caller's stop.
   const closeAll = async () => {
     const attached = client;
     client = null;
     if (attached?.canvasId) {
       await unregisterCanvas(attached.record, attached.canvasId, instanceId, { fetchImpl }).catch(() => {});
     }
+    let stopFailure = null;
+    const surface = error => { stopFailure ??= error; };
     const nextControl = control;
     control = null;
-    if (nextControl) await nextControl.stop();
-    published = false;
+    if (nextControl) await nextControl.stop().catch(surface);
     // Remove only our own record; a newer owner must never lose its file.
-    await removeDiscovery(discoveryPath, instanceId);
+    await removeDiscovery(discoveryPath, instanceId).catch(() => {});
     const current = proxy;
     proxy = null;
     owning = false;
-    if (current) await current.stop();
+    if (current) await current.stop().catch(surface);
+    if (stopFailure) throw stopFailure;
   };
   // A busy port is not automatically a failure to hide behind a generic message:
   // classify it so the notice can name the endpoint and its owner. Classification
@@ -165,7 +171,6 @@ export function createController({ config, createProxy = createCanvasProxy, prob
           startedAt: new Date().toISOString(),
         });
         control = nextControl;
-        published = true;
       } catch {
         await nextControl.stop().catch(() => {});
       }
@@ -182,6 +187,18 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       const current = registry.current;
       if (current && current.url !== client.registeredUrl) {
         const answer = await registerCanvas(client.record, current.url, instanceId, { fetchImpl });
+        // Registration is asynchronous too: a stop that landed while it was
+        // pending must win, exactly like the owner path below. The rotation it
+        // just committed is withdrawn so the owner does not keep an entry this
+        // session will never advertise.
+        if (disposed || !enabled || ticket !== generation) {
+          await unregisterCanvas(client.record, answer.canvasId, instanceId, { fetchImpl }).catch(() => {});
+          // Every one of those conditions means a stop was requested, so this
+          // session must stop looking live immediately rather than after the
+          // queued cleanup drains.
+          client = null;
+          return status();
+        }
         client = { ...client, ...answer, registeredUrl: current.url };
       }
       return status();
@@ -196,6 +213,13 @@ export function createController({ config, createProxy = createCanvasProxy, prob
         await closeAll();
       } else {
         await becomeOwner(next);
+        // Ownership setup is asynchronous: a stop or shutdown that landed
+        // during control startup or record publication must still win, so the
+        // ticket is rechecked before ownership is committed.
+        if (disposed || !enabled || ticket !== generation) {
+          await closeAll();
+          return status();
+        }
         owning = true;
       }
     } catch (error) {

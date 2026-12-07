@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createController } from '../src/controller.js';
@@ -100,7 +100,22 @@ test('concurrent starts share one listener and stop cancels a pending start', as
   const started = new Promise(resolve => { entered = resolve; });
   const gate = new Promise(resolve => { release = resolve; });
   const f = fake(async () => { entered(); await gate; });
-  const c = createController({ config, createProxy: f.createProxy, discoveryPath: path });
+  // The control-plane gate below is disarmed until the second phase arms it,
+  // so ordinary starts never wait on it.
+  let armed = false;
+  let releaseControl;
+  let controlEntered;
+  const controlGate = new Promise(resolve => { releaseControl = resolve; });
+  const controlStarted = new Promise(resolve => { controlEntered = resolve; });
+  let controlStops = 0;
+  const c = createController({
+    config, createProxy: f.createProxy, discoveryPath: path,
+    createControl: () => ({
+      port: 45678,
+      start: async () => { if (armed) { controlEntered(); await controlGate; } },
+      stop: async () => { controlStops++; },
+    }),
+  });
   const a = c.start();
   const b = c.start();
   await started;
@@ -111,22 +126,90 @@ test('concurrent starts share one listener and stop cancels a pending start', as
   assert.equal(f.calls.starts, 1);
   assert.equal(f.calls.stops, 1);
   assert.equal((await c.start()).running, true);
+  await c.stop();
+
+  // The same cancellation must hold when the pause sits inside the owner's
+  // control-plane startup rather than the proxy bind: a stop that lands while
+  // ownership is being set up must never let the start resolve as an owner.
+  armed = true;
+  const cancelled = c.start();
+  await controlStarted;
+  const stopping = c.stop();
+  releaseControl();
+  const answer = await cancelled;
+  await stopping;
+  assert.equal(answer.running, false, 'ownership is never committed for a stale ticket');
+  assert.equal(answer.role, null);
+  assert.equal(c.status().running, false);
+  assert.equal(f.calls.stops, 3, 'the proxy bound by the cancelled start is released');
+  assert.equal(controlStops, 2, 'the control listener it opened is closed too');
+  assert.equal(await readDiscovery(path), null, 'no record outlives the cancelled start');
   await c.shutdown();
 });
 
+test('a record-removal failure never strands the proxy listener past the stop', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'canvas-lan-strand-'));
+  t.after(async () => {
+    await chmod(dir, 0o700).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  const path = join(dir, 'lan-proxy.json');
+  const f = fake();
+  const c = createController({ config, createProxy: f.createProxy, discoveryPath: path });
+  const started = await c.start();
+  assert.equal(started.role, 'owner');
+  const record = await readDiscovery(path);
+  assert.notEqual(record, null);
+  // Permissions revoked under the live session: the record stays readable
+  // (so it is verifiably ours) but can no longer be removed. The removal is
+  // best-effort, yet it must never cost the release of the listeners.
+  await chmod(dir, 0o500);
+  const stopped = await c.stop();
+  assert.equal(stopped.running, false, 'a best-effort removal failure never fails the stop');
+  assert.equal(f.calls.stops, 1, 'the proxy listener is released regardless');
+  assert.equal(await probeOwner(record), false, 'the control listener is closed too');
+  assert.equal(c.status().running, false);
+  assert.equal(c.status().role, null);
+});
+
+test('a listener-stop failure surfaces after every release step still ran', async t => {
+  const { path } = await scratch(t, 'surface');
+  const f = fake();
+  let controlStops = 0;
+  const c = createController({
+    config, createProxy: f.createProxy, discoveryPath: path,
+    createControl: () => ({
+      port: 45678,
+      start: async () => {},
+      stop: async () => { controlStops++; throw new Error('control plane refused to close'); },
+    }),
+  });
+  await c.start();
+  await assert.rejects(c.stop(), /control plane refused to close/);
+  assert.equal(controlStops, 1);
+  assert.equal(f.calls.stops, 1, 'the proxy release runs even when the control stop failed');
+  assert.equal(await readDiscovery(path), null, 'record removal still ran');
+  assert.equal(c.status().running, false);
+});
+
 test('real occupied port fails without stealing it; later explicit start can recover', async t => {
+  const { path } = await scratch(t, 'recover');
   const occupied = http.createServer();
   occupied.listen(0, '127.0.0.1');
   await once(occupied, 'listening');
   const port = occupied.address().port;
-  const c = createController({ config: { ...config, port } });
+  const c = createController({ config: { ...config, port }, discoveryPath: path });
   t.after(async () => { await c.shutdown(); if (occupied.listening) await new Promise(r => occupied.close(r)); });
   await assert.rejects(c.start(), { code: 'EADDRINUSE' });
   assert.equal(c.status().running, false);
   assert.equal(occupied.listening, true);
   await new Promise(r => occupied.close(r));
   assert.equal((await c.start()).port, port);
+  // The recovered owner publishes into the injected record path only, never
+  // into the user's real configuration directory.
+  assert.match((await readDiscovery(path)).instanceId, /^[A-Za-z0-9_-]{8,128}$/);
   await c.shutdown();
+  assert.equal(await readDiscovery(path), null);
 });
 
 test('no short link is advertised while no canvas is registered', async t => {
@@ -198,11 +281,16 @@ test('a record describing another endpoint never claims the occupied port', asyn
   assert.equal(occupied.listening, true);
 });
 
-test('a non-EADDRINUSE bind failure is rethrown unchanged', async () => {
+test('a non-EADDRINUSE bind failure is rethrown unchanged', async t => {
   const original = Object.assign(new Error('denied'), { code: 'EACCES' });
+  // The fake bind always fails, so the record path is indeed never written;
+  // injecting it purely keeps shutdown's removeDiscovery off the developer's
+  // real configuration directory.
+  const { path } = await scratch(t, 'denied');
   const c = createController({
     config,
     createProxy: () => ({ setTarget() {}, async start() { throw original; }, async stop() {} }),
+    discoveryPath: path,
   });
   await assert.rejects(c.start(), error => error === original);
   await c.shutdown();
@@ -249,7 +337,6 @@ const lanRequest = (port, path, headers = {}) => new Promise((resolve, reject) =
 });
 
 const ownerCanvasToken = 'yabajDuaisDhadnm';
-const ownerCanvas = 'http://127.0.0.1:40223/yabajDuaisDhadnm/d/demo/?view=1';
 const clientCanvasToken = 'z'.repeat(32);
 const clientCanvasUrl = `http://127.0.0.1:40224/${clientCanvasToken}/?view=2`;
 const listenUpstream = async handler => {
@@ -392,4 +479,108 @@ test('a record without a live owner never attaches and keeps the classified fail
   });
   assert.equal(c.status().role, null);
   assert.equal(c.status().running, false);
+});
+
+test('a record whose secret does not match never lets the second controller attach', async t => {
+  const { path: tamperedPath } = await scratch(t, 'mismatch');
+  const ownedOwner = await scratch(t, 'owner-record');
+  const owner = createController({ config, discoveryPath: ownedOwner.path });
+  t.after(() => owner.shutdown());
+  const started = await owner.start();
+  assert.equal(started.role, 'owner');
+  const ownerRecord = await readDiscovery(ownedOwner.path);
+  assert.equal(await probeOwner(ownerRecord), true);
+  // The endpoint and pid are real: only the secret in the copied record is
+  // wrong, so every part of the attach decision looks valid except auth.
+  await writeDiscovery(tamperedPath, {
+    ...ownerRecord,
+    secret: 't'.repeat(43),
+  });
+  const second = createController({
+    config: { ...config, port: ownerRecord.port }, discoveryPath: tamperedPath,
+  });
+  t.after(() => second.shutdown());
+  await assert.rejects(second.start(), error => {
+    assert.equal(error.name, 'EndpointBusyError');
+    assert.deepEqual(error.owner, { pid: ownerRecord.pid, alive: true, answers: false },
+      'a secret mismatch makes the owner look alive but unanswering');
+    return true;
+  });
+  assert.equal((await second.status()).running, false);
+  assert.equal((await second.status()).role, null);
+  assert.equal(await probeOwner(ownerRecord), true, 'the real owner still answers with its own secret');
+});
+
+test('stop then start re-owns with a fresh record; a newer owner record survives a stale stop', async t => {
+  const { path } = await scratch(t, 'reown');
+  const c = createController({ config, discoveryPath: path });
+  t.after(() => c.shutdown());
+  const first = await c.start();
+  assert.equal(first.role, 'owner');
+  const firstRecord = await readDiscovery(path);
+  assert.equal(firstRecord.pid, process.pid);
+  await c.stop();
+  assert.equal(await readDiscovery(path), null, 'the owner withdraws its record with the endpoint');
+  const second = await c.start();
+  assert.equal(second.role, 'owner');
+  const secondRecord = await readDiscovery(path);
+  assert.equal(secondRecord.instanceId, firstRecord.instanceId, 'identity is per process, minted once');
+  assert.equal(secondRecord.pid, process.pid);
+  assert.ok(secondRecord.startedAt >= firstRecord.startedAt, 'the record is republished, not a stale leftover');
+  assert.equal(await probeOwner(secondRecord), true, 'the control plane is freshly listening again');
+
+  // A later owner overwrites the record with its own identity while this
+  // process still holds its listener: this stop must never delete that file.
+  await writeDiscovery(path, {
+    ...secondRecord,
+    instanceId: 'instance-newernewer', pid: 42424242,
+    controlPort: 41237, secret: 'n'.repeat(43),
+  });
+  await c.stop();
+  assert.equal((await readDiscovery(path)).instanceId, 'instance-newernewer',
+    'the newer owner keeps its record');
+});
+
+test('a stop during a client re-registration never commits the rotation', async t => {
+  const { path } = await scratch(t, 'client-cancel');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const owner = createController({ config, discoveryPath: path });
+  t.after(() => owner.shutdown());
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+
+  // Gate only the rotation's registration, so the stop lands while it is pending.
+  let gateNext = false;
+  let releaseRotation;
+  const rotationGate = new Promise(resolve => { releaseRotation = resolve; });
+  let enteredRotation;
+  const rotationStarted = new Promise(resolve => { enteredRotation = resolve; });
+  const client = createController({
+    config: { ...config, port: opened.port }, discoveryPath: path,
+    fetchImpl: async (...args) => {
+      if (gateNext) { enteredRotation(); await rotationGate; }
+      return fetch(...args);
+    },
+  });
+  t.after(() => client.shutdown());
+  const attached = await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+  assert.equal(attached.role, 'client');
+
+  gateNext = true;
+  const pending = client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=3`);
+  await rotationStarted;
+  const stopping = client.stop();
+  releaseRotation();
+  const settled = await pending;
+  await stopping;
+
+  assert.equal(settled.running, false, 'a cancelled rotation never resolves as running');
+  assert.equal(settled.lanUrl, null, 'a cancelled rotation is never advertised');
+  assert.equal((await client.status()).running, false);
+  assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=3`)).status, 404,
+    'the cancelled rotation is withdrawn from the owner');
+  assert.equal((await owner.status()).role, 'owner', 'the owner keeps serving');
+  await client.shutdown();
 });
