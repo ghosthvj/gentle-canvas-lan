@@ -54,7 +54,12 @@ test('real installed canvas: page, sandbox resources, POST, SSE, rotation and st
   await writeFile(join(design, 'part#one.css'), 'body { margin: 0; }');
   const comments = [];
   let canvas;
-  const controller = createController({ config: { host: '127.0.0.1', port: 0, publicOrigin } });
+  // The controller publishes a discovery record on this successful bind and
+  // unlinks it again on stop/shutdown; the injected path keeps the developer's
+  // real ~/.config/gentle-canvas-lan/lan-proxy.json out of the integration run
+  // entirely (the rm in the t.after below removes the injected file with the
+  // fixture directory).
+  const controller = createController({ config: { host: '127.0.0.1', port: 0, publicOrigin }, discoveryPath: join(fixture, 'lan-proxy.json') });
   t.after(async () => { await controller.shutdown(); await canvas?.close(); await rm(fixture, { recursive: true, force: true }); });
   const start = () => startDesignCanvasServer({ designRoot, initialSlug: 'demo', onComment: comment => { comments.push(comment); } });
   canvas = await start();

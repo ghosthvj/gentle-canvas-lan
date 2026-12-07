@@ -115,18 +115,23 @@ test('concurrent starts share one listener and stop cancels a pending start', as
 });
 
 test('real occupied port fails without stealing it; later explicit start can recover', async t => {
+  const { path } = await scratch(t, 'recover');
   const occupied = http.createServer();
   occupied.listen(0, '127.0.0.1');
   await once(occupied, 'listening');
   const port = occupied.address().port;
-  const c = createController({ config: { ...config, port } });
+  const c = createController({ config: { ...config, port }, discoveryPath: path });
   t.after(async () => { await c.shutdown(); if (occupied.listening) await new Promise(r => occupied.close(r)); });
   await assert.rejects(c.start(), { code: 'EADDRINUSE' });
   assert.equal(c.status().running, false);
   assert.equal(occupied.listening, true);
   await new Promise(r => occupied.close(r));
   assert.equal((await c.start()).port, port);
+  // The recovered owner publishes into the injected record path only, never
+  // into the user's real configuration directory.
+  assert.match((await readDiscovery(path)).instanceId, /^[A-Za-z0-9_-]{8,128}$/);
   await c.shutdown();
+  assert.equal(await readDiscovery(path), null);
 });
 
 test('no short link is advertised while no canvas is registered', async t => {
@@ -198,11 +203,15 @@ test('a record describing another endpoint never claims the occupied port', asyn
   assert.equal(occupied.listening, true);
 });
 
-test('a non-EADDRINUSE bind failure is rethrown unchanged', async () => {
+test('a non-EADDRINUSE bind failure is rethrown unchanged', async t => {
   const original = Object.assign(new Error('denied'), { code: 'EACCES' });
+  // The fake bind always fails, so the record path is indeed never written;
+  // injecting it purely keeps shutdown's removeDiscovery off the developer's
+  // real configuration directory.
   const c = createController({
     config,
     createProxy: () => ({ setTarget() {}, async start() { throw original; }, async stop() {} }),
+    discoveryPath: await scratch(t, 'denied'),
   });
   await assert.rejects(c.start(), error => error === original);
   await c.shutdown();
@@ -392,4 +401,64 @@ test('a record without a live owner never attaches and keeps the classified fail
   });
   assert.equal(c.status().role, null);
   assert.equal(c.status().running, false);
+});
+
+test('a record whose secret does not match never lets the second controller attach', async t => {
+  const { path: tamperedPath } = await scratch(t, 'mismatch');
+  const ownedOwner = await scratch(t, 'owner-record');
+  const owner = createController({ config, discoveryPath: ownedOwner.path });
+  t.after(() => owner.shutdown());
+  const started = await owner.start();
+  assert.equal(started.role, 'owner');
+  const ownerRecord = await readDiscovery(ownedOwner.path);
+  assert.equal(await probeOwner(ownerRecord), true);
+  // The endpoint and pid are real: only the secret in the copied record is
+  // wrong, so every part of the attach decision looks valid except auth.
+  await writeDiscovery(tamperedPath, {
+    ...ownerRecord,
+    secret: 't'.repeat(43),
+  });
+  const second = createController({
+    config: { ...config, port: ownerRecord.port }, discoveryPath: tamperedPath,
+  });
+  t.after(() => second.shutdown());
+  await assert.rejects(second.start(), error => {
+    assert.equal(error.name, 'EndpointBusyError');
+    assert.deepEqual(error.owner, { pid: ownerRecord.pid, alive: true, answers: false },
+      'a secret mismatch makes the owner look alive but unanswering');
+    return true;
+  });
+  assert.equal((await second.status()).running, false);
+  assert.equal((await second.status()).role, null);
+  assert.equal(await probeOwner(ownerRecord), true, 'the real owner still answers with its own secret');
+});
+
+test('stop then start re-owns with a fresh record; a newer owner record survives a stale stop', async t => {
+  const { path } = await scratch(t, 'reown');
+  const c = createController({ config, discoveryPath: path });
+  t.after(() => c.shutdown());
+  const first = await c.start();
+  assert.equal(first.role, 'owner');
+  const firstRecord = await readDiscovery(path);
+  assert.equal(firstRecord.pid, process.pid);
+  await c.stop();
+  assert.equal(await readDiscovery(path), null, 'the owner withdraws its record with the endpoint');
+  const second = await c.start();
+  assert.equal(second.role, 'owner');
+  const secondRecord = await readDiscovery(path);
+  assert.equal(secondRecord.instanceId, firstRecord.instanceId, 'identity is per process, minted once');
+  assert.equal(secondRecord.pid, process.pid);
+  assert.ok(secondRecord.startedAt >= firstRecord.startedAt, 'the record is republished, not a stale leftover');
+  assert.equal(await probeOwner(secondRecord), true, 'the control plane is freshly listening again');
+
+  // A later owner overwrites the record with its own identity while this
+  // process still holds its listener: this stop must never delete that file.
+  await writeDiscovery(path, {
+    ...secondRecord,
+    instanceId: 'instance-newernewer', pid: 42424242,
+    controlPort: 41237, secret: 'n'.repeat(43),
+  });
+  await c.stop();
+  assert.equal((await readDiscovery(path)).instanceId, 'instance-newernewer',
+    'the newer owner keeps its record');
 });

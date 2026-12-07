@@ -302,3 +302,100 @@ test('a registered guest is served by the proxy while the owner canvas keeps its
   );
   assert.equal((await lan(`/${canvasToken}/`)).status, 200);
 });
+
+test('an endpoint whose owner has no canvas still explains itself to a browser', async t => {
+  const upstream = http.createServer((_req, res) => res.end('upstream-body'));
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const origin = `http://127.0.0.1:${upstream.address().port}`;
+  t.after(async () => { await upstream.close(); upstream.closeAllConnections(); });
+  const proxy = createCanvasProxy({ host: '127.0.0.1', port: 0, publicOrigin, shortCode });
+  await proxy.start();
+  t.after(() => proxy.stop());
+  const guestToken = 'GvstAbCdEfGhIjKl';
+  proxy.addGuest({ canvasId: '11111111-1111-1111-1111-111111111111', instanceId: otherInstance,
+    origin, token: guestToken, url: `${origin}/${guestToken}/?v=2` });
+  const lan = async path => controlRequest(proxy.port, path, { host: 'canvas.test:34316' });
+
+  // With no owner canvas an unaddressed request still gets the explained
+  // page, never a bare 404: the decision reads the owner's own slot only,
+  // whatever guests are attached.
+  const unknown = await lan('/unknownunknown123456/');
+  assert.equal(unknown.status, 502);
+  assert.match(unknown.headers['content-type'], /text\/html/);
+  assert.match(unknown.text, /not running/);
+  const wrongCode = await lan('/s/wrongwrongwrongwro');
+  assert.equal(wrongCode.status, 502,
+    'an unknown short code with no owner canvas falls back to the explained page');
+
+  // A registered guest keeps its documented redirect and forwards normally.
+  const shorts = await lan(`/s/${shortCode}`);
+  assert.equal(shorts.status, 302);
+  assert.equal(shorts.headers.location, `${publicOrigin}/${guestToken}/?v=2`);
+  assert.equal((await lan(`/${guestToken}/?v=2`)).status, 200);
+
+  // Once the owner owns a canvas, the same requests answer as documented.
+  proxy.setTarget({ origin, token: canvasToken, url: `${origin}/${canvasToken}/d/demo/?view=1` });
+  const hosted = await lan(`/s/${shortCode}`);
+  assert.equal(hosted.status, 302);
+  assert.equal(hosted.headers.location, `${publicOrigin}/abcdefghijklmnop/d/demo/?view=1`,
+    'the single short code still follows the newest registration');
+  assert.equal((await lan('/unknownunknown123456/')).status, 404);
+  assert.equal((await lan(`/${canvasToken}/d/demo/?view=1`)).status, 200,
+    "the owner's own canvas forwards through its own slot");
+});
+
+test('authentication rejects before any body parsing or registry mutation', async t => {
+  const { p, admissions } = await plane(t);
+  const oversized = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port: p.port, path: '/register', method: 'POST',
+      headers: { host: `127.0.0.1:${p.port}`, 'content-type': 'application/json' },
+    }, res => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, text }));
+    });
+    req.on('error', reject);
+    req.end('x'.repeat(32768));
+  });
+  assert.equal(oversized.status, 403, 'an unauthenticated body is refused as a secret failure, not parsed');
+  assert.equal(oversized.text, 'Forbidden\n');
+  assert.equal(oversized.text.length < 40, true, 'the unauthenticated route never exists');
+  assert.equal(admissions.length, 0, 'nothing is admitted without the secret');
+  assert.equal(p.entries().length, 0, 'the registry stays empty');
+
+  const root = await controlRequest(p.port, '/');
+  assert.equal(root.status, 403, 'there is no unauthenticated page, / included');
+  const rootAuthed = await controlRequest(p.port, '/', { auth: secret });
+  assert.equal(rootAuthed.status, 404, 'an authenticated caller learns the route does not exist');
+  assert.equal((await controlRequest(p.port, '/health')).status, 403);
+});
+
+test('a registration answer is minted by the owner, never copied from the caller', async t => {
+  const { p, admissions } = await plane(t);
+  const answer = await controlRequest(p.port, '/register', {
+    auth: secret, method: 'POST',
+    body: JSON.stringify({
+      url: canvasUrl, instanceId,
+      shortCode: 'ForgedCode12345',
+      token: 'forgedforgedforg1',
+      canvasId: '22222222-2222-2222-2222-222222222222',
+      lanUrl: `${publicOrigin}/forged/forged/`,
+      instanceField: 'ignored',
+    }),
+  });
+  assert.equal(answer.status, 200);
+  const payload = JSON.parse(answer.text);
+  assert.match(payload.canvasId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.notEqual(payload.canvasId, '22222222-2222-2222-2222-222222222222',
+    'the canvas id is server-minted');
+  assert.equal(payload.token, canvasToken, 'the token is derived from the validated URL');
+  assert.equal(payload.lanUrl, `${publicOrigin}/abcdefghijklmnop/d/demo/?view=1`,
+    'the LAN URL is built from the registered path');
+  assert.equal(payload.shortUrl, `${publicOrigin}/s/${shortCode}`, 'the caller never supplies the short code');
+  assert.equal(admissions.length, 1);
+  assert.equal(admissions[0].token, canvasToken);
+  assert.equal(admissions[0].canvasId, payload.canvasId, 'the admitted entry is the minted one');
+});

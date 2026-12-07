@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createController } from '../src/controller.js';
 import { installCanvasLan } from '../src/extension.js';
 
@@ -21,6 +24,14 @@ const get = (port, path, { method = 'GET', hostHeader = host } = {}) => new Prom
   req.end();
 });
 
+// The controller publishes a discovery record on a successful bind; injecting a
+// temp path keeps the developer's real configuration directory out of the tests.
+const discoveryScratch = async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'canvas-lan-short-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return join(dir, 'lan-proxy.json');
+};
+
 test('short code is a stable session capability that redirects without reaching upstream', async t => {
   const seen = [];
   const upstream = http.createServer((req, res) => {
@@ -31,7 +42,7 @@ test('short code is a stable session capability that redirects without reaching 
   await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => upstream.close());
   const upstreamPort = upstream.address().port;
-  const c = createController({ config: { host: '127.0.0.1', port: 0, publicOrigin } });
+  const c = createController({ config: { host: '127.0.0.1', port: 0, publicOrigin }, discoveryPath: await discoveryScratch(t) });
   t.after(() => c.shutdown());
 
   assert.equal(c.status().shortUrl, null);

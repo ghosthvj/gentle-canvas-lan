@@ -86,6 +86,16 @@ test('removal never deletes a newer owner record', async t => {
   assert.equal(await readDiscovery(path), null);
 });
 
+test('a record that exists but cannot be read is never removed', async t => {
+  const { path } = await scratch(t);
+  // A directory at the record path is present but unreadable: the read fails
+  // for reasons other than absence, so removal must leave the entry alone.
+  await mkdir(path, { recursive: true });
+  assert.equal(await removeDiscovery(path, instanceId), false);
+  assert.equal(await removeDiscovery(path, 'someone-else'), false);
+  assert.equal((await stat(path)).isDirectory(), true, 'the unreadable entry still exists');
+});
+
 test('liveness reads the pid table without signalling', () => {
   assert.equal(isProcessAlive(process.pid), true);
   assert.equal(isProcessAlive(0), false);

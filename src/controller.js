@@ -42,7 +42,6 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   const secret = randomBytes(32).toString('base64url');
   let proxy = null;
   let control = null;
-  let published = false;
   let client = null;
   let owning = false;
   let enabled = true;
@@ -92,7 +91,6 @@ export function createController({ config, createProxy = createCanvasProxy, prob
     const nextControl = control;
     control = null;
     if (nextControl) await nextControl.stop();
-    published = false;
     // Remove only our own record; a newer owner must never lose its file.
     await removeDiscovery(discoveryPath, instanceId);
     const current = proxy;
@@ -165,7 +163,6 @@ export function createController({ config, createProxy = createCanvasProxy, prob
           startedAt: new Date().toISOString(),
         });
         control = nextControl;
-        published = true;
       } catch {
         await nextControl.stop().catch(() => {});
       }
