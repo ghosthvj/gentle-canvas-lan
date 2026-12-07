@@ -503,14 +503,14 @@ test('index refusals are counted by the failure bucket without throttling reads'
     'a legitimate read is never throttled by refusals around it');
 });
 
-test('a hostile design slug is escaped into the index instead of rendered', async t => {
+test('an ampersand in a design slug is escaped instead of reaching the markup raw', async t => {
   const f = await fixture(t);
-  const hostile = 'x'.repeat(16);
-  f.proxy.setTarget({ origin: f.origin, token, url: `${f.origin}/${token}/d/${'"><img src=x onerror=alert(1)>'}/?v=1` }, 'AbCdEfGhIjKlMnOp');
+  // `&` is one of the few metacharacters a URL preserves verbatim in a path, so it
+  // is the one that can actually reach the renderer from here.
+  f.proxy.setTarget({ origin: f.origin, token, url: `${f.origin}/${token}/d/a&b&c/?v=1` }, 'AbCdEfGhIjKlMnOp');
   const index = await f.request('/', {});
   assert.equal(index.status, 200);
-  assert.doesNotMatch(index.body, /<img src=x/, 'a slug never becomes markup');
-  assert.match(index.body, /&lt;img src=x onerror=alert\(1\)&gt;|%3Cimg|canvas/,
-    'the slug is present as text, or falls back to the generic label');
-  assert.doesNotMatch(index.body, /onerror=alert\(1\)>/, 'no unescaped attribute can escape');
+  assert.match(index.body, /<span class="name">a&amp;b&amp;c<\/span>/, 'the slug is escaped at render');
+  assert.doesNotMatch(index.body, /a&b&c/, 'no raw ampersand sequence survives into the page');
+  assert.match(index.body, /<span class="age">\d+s<\/span>/, 'the age column is still rendered');
 });

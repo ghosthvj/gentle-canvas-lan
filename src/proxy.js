@@ -212,16 +212,19 @@ export function createCanvasProxy({ host, port, publicOrigin, maxBodyBytes = 50 
       if (!entry?.path || !entry.code) continue;
       // Every rendered field is escaped at this boundary: a design slug reaches
       // this page from an upstream canvas path and is not ours to trust.
-      rows.push({
-        name: escapeHtml(slugOf(entry.path)),
-        age: escapeHtml(describeAge(entry.at)),
-        code: entry.code,
-      });
+      rows.push({ slug: slugOf(entry.path), age: describeAge(entry.at), code: entry.code });
     }
-    rows.sort((left, right) => left.name.localeCompare(right.name));
+    // Sort the source values, not their escaped forms: ordering must not depend on
+    // how an entity happens to serialize.
+    rows.sort((left, right) => left.slug.localeCompare(right.slug));
+    // Every value that reaches the markup is escaped right here, the short code
+    // included, so the invariant does not lean on a second validation elsewhere.
+    const list = rows.map(({ slug, age, code }) => ({
+      name: escapeHtml(slug), age: escapeHtml(age), code: escapeHtml(code),
+    }));
     const count = rows.length;
     const body = count
-      ? `<ul>\n${rows.map(({ name, age, code }) => `    <li><a class="row" href="/s/${code}"><span class="name">${name}</span><span class="age">${age}</span><span class="code">/s/${code}</span><span class="go" aria-hidden="true">→</span></a></li>`).join('\n')}\n  </ul>`
+      ? `<ul>\n${list.map(({ name, age, code }) => `    <li><a class="row" href="/s/${code}"><span class="name">${name}</span><span class="age">${age}</span><span class="code">/s/${code}</span><span class="go" aria-hidden="true">→</span></a></li>`).join('\n')}\n  </ul>`
       : `  <section class="empty"><h2>No canvas is registered on this endpoint.</h2><p>Open a design and it appears here.</p></section>`;
     return indexPage({ publicOrigin, count, body });
   };
