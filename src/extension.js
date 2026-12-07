@@ -258,11 +258,20 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
       return showNotice(ctx, 'Canvas LAN settings cannot change from this session: it is a client of the Pi process that owns the endpoint. Run /canvas-lan:setup there.', 'error');
     }
     if (!controller) {
-      // No controller yet, but another process may already own this endpoint.
-      // Rewriting the shared settings from here would give one machine two
-      // truths about where its LAN endpoint lives.
+      // No controller yet, but another process may already own the endpoint this
+      // session is configuring. Only that record can block a change: a record for
+      // another address describes a different endpoint, not a second truth about
+      // this one, and moving away from a contested endpoint is how a conflict is
+      // resolved in the first place.
       const record = await readDiscovery(discoveryPath).catch(() => null);
-      if (record && record.pid !== process.pid && await probeOwner(record)) {
+      let current = null;
+      try {
+        const config = effectiveConfig();
+        current = { host: config.host, port: config.port };
+      } catch { current = null; }
+      const sameEndpoint = record && current &&
+        record.ip === current.host && record.port === current.port;
+      if (sameEndpoint && record.pid !== process.pid && await probeOwner(record)) {
         return showNotice(ctx, `Canvas LAN settings cannot change from this session: Pi pid ${record.pid} owns the endpoint ${record.ip}:${record.port}. Run /canvas-lan:setup there.`, 'error');
       }
     }
