@@ -109,8 +109,12 @@ test('a second process attaches to the owner it finds and serves through it', { 
   const index = await get(port, '/');
   assert.equal(index.status, 200);
   assert.equal(index.headers['cache-control'], 'no-store');
-  assert.match(index.body, /owner - \d+s - http:\/\/127\.0\.0\.1:\d+\/s\/[0-9a-f]{16}/);
-  assert.match(index.body, /client - \d+s - http:\/\/127\.0\.0\.1:\d+\/s\/[0-9a-f]{16}/);
+  assert.match(index.headers['content-type'], /^text\/html/);
+  assert.match(index.body, /<span class="name">owner<\/span>/);
+  assert.match(index.body, /<span class="name">client<\/span>/);
+  assert.match(index.body, /<span class="count">2 live<\/span>/);
+  assert.equal((index.body.match(/href="\/s\/[0-9a-f]{16}"/g) ?? []).length, 2,
+    'each live canvas contributes exactly one link');
   assert.doesNotMatch(index.body, new RegExp(clientToken), 'the index never prints a token');
 
   const clientShort = attached.shortUrl.replace(publicOrigin, '');

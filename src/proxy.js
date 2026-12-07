@@ -48,6 +48,73 @@ function validateCode(code) {
   return code;
 }
 
+
+// A slug comes from a canvas path, so it is untrusted text: the index is the one
+// page that renders attacker-influenced strings into HTML.
+const escapeHtml = value => String(value).replace(/[&<>"']/g, character => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[character]));
+
+// Server-emitted, dependency-free page: the endpoint has no frontend build, and
+// this is the same convention the explained 502 page already follows.
+const indexPage = ({ publicOrigin, count, body }) => `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canvas LAN — ${count} live</title>
+<style>
+  :root{--bg:#0b0d10;--surface:#121620;--rule:#1f2530;--text:#e6e8ec;--muted:#9aa3b2;--accent:#7dd3a0;--focus:#8ab4ff;--mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font:14px/1.5 var(--mono);-webkit-font-smoothing:antialiased}
+  .wrap{max-width:920px;margin:0 auto;padding:64px 28px 96px}
+  .head{display:flex;align-items:baseline;gap:12px;margin-bottom:4px}
+  h1{font-size:15px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;margin:0}
+  .count{color:var(--accent);font-size:13px}
+  .endpoint{color:var(--muted);font-size:13px;margin:0 0 40px}
+  .endpoint code{color:var(--text)}
+  .cols,.row{display:grid;grid-template-columns:1fr 84px 152px 20px;gap:16px;align-items:baseline}
+  .cols{color:var(--muted);font-size:11px;letter-spacing:.12em;text-transform:uppercase;padding:0 10px 10px;border-bottom:1px solid var(--rule)}
+  .cols span:nth-child(2),.cols span:nth-child(3){text-align:right}
+  ul{list-style:none;margin:0;padding:0}
+  li+li{border-top:1px solid var(--rule)}
+  .row{padding:16px 10px;text-decoration:none;color:inherit;border-radius:6px;transition:background-color .12s ease}
+  .row:hover{background:var(--surface)}
+  .row:focus-visible{outline:2px solid var(--focus);outline-offset:-2px;background:var(--surface)}
+  .name{font-size:15px;color:var(--text);overflow-wrap:anywhere}
+  .age{color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
+  .code{color:var(--accent);text-align:right}
+  .go{color:var(--muted);text-align:right}
+  .row:hover .go,.row:focus-visible .go{color:var(--text)}
+  footer{margin-top:40px;color:var(--muted);font-size:12px;line-height:1.7;border-top:1px solid var(--rule);padding-top:16px}
+  footer code{color:var(--text)}
+  .empty{margin-top:28px;padding:28px 24px;border:1px dashed var(--rule);border-radius:8px;color:var(--muted)}
+  .empty h2{color:var(--text);font-size:14px;font-weight:600;margin:0 0 6px}
+  .empty p{margin:0}
+  @media (max-width:560px){
+    .wrap{padding:40px 18px 72px}
+    .cols{display:none}
+    .row{grid-template-columns:1fr auto;row-gap:4px;padding:14px 4px}
+    .name{grid-column:1/2}
+    .go{grid-column:2/3;grid-row:1/2}
+    .age{grid-column:1/2;grid-row:2/3;text-align:left;font-size:13px}
+    .code{display:none}
+  }
+  @media (prefers-reduced-motion:reduce){.row{transition:none}}
+</style>
+<body>
+<main class="wrap">
+  <div class="head"><h1>Canvas LAN</h1><span class="count">${count} live</span></div>
+  <p class="endpoint">Served from <code>${escapeHtml(publicOrigin)}</code></p>
+  ${body}
+  <footer>
+    Each link belongs to one design.<br>
+    Run <code>/canvas-lan:status</code> to see which session owns each endpoint.
+  </footer>
+</main>
+</body>
+</html>
+`;
+
 function validateTarget(target) {  if (target === null) return null;
   // URL.origin omits :80, so canonical loopback HTTP denotes that explicit default.
   const match = typeof target?.origin === 'string' && /^http:\/\/127\.0\.0\.1(?::([0-9]+))?$/.exec(target.origin);
@@ -143,10 +210,23 @@ export function createCanvasProxy({ host, port, publicOrigin, maxBodyBytes = 50 
     const rows = [];
     for (const entry of [target, ...guests.values()]) {
       if (!entry?.path || !entry.code) continue;
-      rows.push(`${slugOf(entry.path)} - ${describeAge(entry.at)} - ${publicOrigin}/s/${entry.code}`);
+      // Every rendered field is escaped at this boundary: a design slug reaches
+      // this page from an upstream canvas path and is not ours to trust.
+      rows.push({ slug: slugOf(entry.path), age: describeAge(entry.at), code: entry.code });
     }
-    rows.sort();
-    return rows.length ? `${rows.join('\n')}\n` : 'No canvas is registered on this endpoint.\n';
+    // Sort the source values, not their escaped forms: ordering must not depend on
+    // how an entity happens to serialize.
+    rows.sort((left, right) => left.slug.localeCompare(right.slug));
+    // Every value that reaches the markup is escaped right here, the short code
+    // included, so the invariant does not lean on a second validation elsewhere.
+    const list = rows.map(({ slug, age, code }) => ({
+      name: escapeHtml(slug), age: escapeHtml(age), code: escapeHtml(code),
+    }));
+    const count = rows.length;
+    const body = count
+      ? `<ul>\n${list.map(({ name, age, code }) => `    <li><a class="row" href="/s/${code}"><span class="name">${name}</span><span class="age">${age}</span><span class="code">/s/${code}</span><span class="go" aria-hidden="true">→</span></a></li>`).join('\n')}\n  </ul>`
+      : `  <section class="empty"><h2>No canvas is registered on this endpoint.</h2><p>Open a design and it appears here.</p></section>`;
+    return indexPage({ publicOrigin, count, body });
   };
   const entryByCode = code => {
     if (typeof code !== 'string' || !CODE.test(code)) return null;
@@ -201,8 +281,10 @@ export function createCanvasProxy({ host, port, publicOrigin, maxBodyBytes = 50 
       if (req.method !== 'GET') return fail(404);
       const body = renderIndex();
       res.writeHead(200, {
-        'content-type': 'text/plain; charset=utf-8',
+        'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
+        // The page is ours and needs nothing: no fetches, no forms, no base.
+        'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
         'content-length': Buffer.byteLength(body),
       });
       return res.end(body);
