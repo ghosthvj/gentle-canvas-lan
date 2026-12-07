@@ -82,7 +82,9 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       role: owning ? 'owner' : null,
       port: owning ? proxy.port : null,
       ownerPid: null,
-      canvases: owning && typeof control?.entries === 'function' ? control.entries().length : null,
+      // The owner's own canvas lives in the proxy target, not on the control
+      // plane's book, so it has to be counted here or the readout is short by one.
+      canvases: owning ? (current ? 1 : 0) + (typeof control?.entries === 'function' ? control.entries().length : 0) : null,
       published,
       localUrl: current?.url ?? null,
       lanUrl: owning && local ? `${config.publicOrigin}${local.pathname}${local.search}` : null,
@@ -156,6 +158,10 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       const record = await readDiscovery(discoveryPath);
       if (record && record.ip === config.host && record.port === config.port) {
         const alive = isAlive(record.pid);
+        // S8: a record whose pid is verifiably dead is stale, so it is withdrawn
+        // here rather than left to mislead the next session. A live pid is never
+        // touched, and no process is ever signalled to find this out.
+        if (!alive) await removeDiscovery(discoveryPath, record.instanceId).catch(() => {});
         owner = { record, pid: record.pid, alive, answers: alive ? await probeRecord(record) : false };
       }
     } catch { owner = null; }
@@ -330,9 +336,18 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       }
       return false;
     },
-    clearCanvas() {
+    async clearCanvas() {
       registry.clear();
       proxy?.setTarget(null);
+      // The design-stop path: this session's local canvas is gone, so the owner
+      // must stop forwarding to it now. Leaving the registration behind keeps it
+      // advertised and renewing a link that cannot work.
+      stopLease();
+      const attached = client;
+      client = null;
+      if (attached?.canvasId) {
+        await unregisterCanvas(attached.record, attached.canvasId, instanceId, { fetchImpl }).catch(() => {});
+      }
     },
     stop() {
       enabled = false;

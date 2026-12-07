@@ -644,3 +644,67 @@ test('a dead local canvas withdraws its registration from the owner', async t =>
     'the registration is withdrawn at once, not left to the lease');
   assert.equal((await lanRequest(opened.port, `/${ownerCanvasToken}/d/demo/?view=1`)).body, 'owner-canvas');
 });
+
+test('status counts the owner canvas among the live canvases', async t => {
+  const { path } = await scratch(t, 'count');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); });
+  const owner = createController({ config, discoveryPath: path });
+  t.after(() => owner.shutdown());
+  await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  assert.equal(owner.status().canvases, 1, 'the owner canvas is a live canvas');
+});
+
+test('a client detaches its registration on both dead-canvas paths', async t => {
+  const { path } = await scratch(t, 'detach');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+  const owner = createController({ config: { ...config, leaseTtlMs: 60000 }, discoveryPath: path });
+  t.after(() => owner.shutdown());
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const client = createController({
+    config: { ...config, port: opened.port, leaseTtlMs: 60000 }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  const attached = await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+  const code = attached.shortUrl.split('/s/')[1];
+
+  // The design-stop path.
+  await client.clearCanvas();
+  assert.equal(client.status().role, null, 'a stopped design detaches the client');
+  assert.equal((await lanRequest(opened.port, `/s/${code}`)).status, 404,
+    'the owner stops advertising the dead canvas');
+
+  // The status-probe path.
+  const again = await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=3`, { enable: true });
+  const code2 = again.shortUrl.split('/s/')[1];
+  await closeUpstream(clientUpstream);
+  assert.equal(await client.checkCanvas(), false);
+  assert.equal((await lanRequest(opened.port, `/s/${code2}`)).status, 404,
+    'checkCanvas withdraws the registration from the owner');
+  assert.equal((await lanRequest(opened.port, `/${ownerCanvasToken}/d/demo/?view=1`)).body, 'owner-canvas');
+});
+
+test('a record whose pid is dead is withdrawn instead of being trusted', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'canvas-lan-stale-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'lan-proxy.json');
+  const occupied = http.createServer();
+  occupied.listen(0, '127.0.0.1');
+  await once(occupied, 'listening');
+  const port = occupied.address().port;
+  await writeDiscovery(path, {
+    instanceId: 'instance-deadbeef', pid: 1e9, ip: '127.0.0.1', port,
+    controlPort: 41237, secret: 's'.repeat(43),
+  });
+  const c = createController({ config: { ...config, port }, discoveryPath: path });
+  t.after(async () => { await c.shutdown(); if (occupied.listening) await new Promise(r => occupied.close(r)); });
+  await assert.rejects(c.start(), error => {
+    assert.equal(error.code, 'EADDRINUSE');
+    assert.equal(error.owner.alive, false);
+    return true;
+  });
+  assert.equal(await readDiscovery(path), null, 'a record whose pid is dead is withdrawn');
+  assert.equal(occupied.listening, true, 'the foreign listener is untouched');
+});
