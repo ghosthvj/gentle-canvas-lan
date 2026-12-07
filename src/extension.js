@@ -1,11 +1,13 @@
 import { readConfig } from './config.js';
 import { createController } from './controller.js';
+import { describeFailure } from './discovery.js';
 import { createOriginInspector } from './origin-check.js';
 import { attachSidebar } from './sidebar-adapter.js';
 import { createLanPanel } from './lan-panel.js';
 import { defaultSettingsPath, loadSettings, mergeSettings, saveSettings, validateSettings } from './settings.js';
 import { createSetupPanel } from './setup-panel.js';
 import { truncateToWidth } from './text-fit.js';
+import { dirname, join } from 'node:path';
 
 const noticeUrl = /^Design canvas(?: refreshed)?: (http:\/\/(?:127\.0\.0\.1|localhost):\d+\/\S*)/m;
 // The TUI keeps one transient dim status line and each new info notification
@@ -126,9 +128,23 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
     try { saved = await loadSettings(settingsPath); } catch { saved = {}; }
   };
   const effectiveConfig = () => readConfig(mergeSettings(env, saved));
+  // The discovery record lives beside the settings it belongs to, so tests and XDG
+  // overrides reach both through one path.
+  const discoveryPath = join(dirname(settingsPath), 'lan-proxy.json');
   const getController = async () => {
     await ensureSettings();
-    return controller ??= makeController({ config: effectiveConfig() });
+    return controller ??= makeController({ config: effectiveConfig(), discoveryPath });
+  };
+  // A failed start must name its cause: config errors are already sanitized, so
+  // everything else reports the code and endpoint, plus the owner when one is known.
+  // Raw URLs are never echoed.
+  const describeError = (error, action) => {
+    let endpoint = null;
+    try {
+      const config = effectiveConfig();
+      endpoint = { host: config.host, port: config.port };
+    } catch { endpoint = null; }
+    return describeFailure(error, endpoint, action);
   };
   // A registered canvas is not a running canvas: probe before advertising a link.
   const liveState = async instance => {
@@ -164,8 +180,10 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
       report(ctx, state, false);
       return state;
     } catch (error) {
-      // Config/validation errors are sanitized by the config module. Never echo raw URLs.
-      showNotice(ctx, error instanceof TypeError ? error.message : 'Could not start the LAN canvas proxy. Check the configured address and port.', 'error');
+      // A failed open retires the link and widget an earlier open advertised: the
+      // proxy may now point at a canvas this session could not publish.
+      clearLinks();
+      showNotice(ctx, describeError(error, 'start the LAN canvas proxy'), 'error');
     }
   })());
   const watch = ctx => {
@@ -225,7 +243,7 @@ export function installCanvasLan(pi, { env = process.env, makeController = creat
       watch(ctx);
       try { await handler(ctx); }
       catch (error) {
-        showNotice(ctx, error instanceof TypeError ? error.message : 'Could not start the LAN canvas proxy. Check the configured address and port.', 'error');
+        showNotice(ctx, describeError(error, 'run that command'), 'error');
       }
     },
   });
