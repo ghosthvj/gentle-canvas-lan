@@ -1,0 +1,28 @@
+{
+  "title": "Canvas LAN index page",
+  "brief": "The GET / index of the canvas LAN endpoint: see which designs are live and open one",
+  "feature": "odd/tasks/lan-proxy-multi-session.md",
+  "artboards": [
+    {
+      "file": "01-console-rows.html",
+      "title": "Console rows",
+      "tradeoff": "Closest to the audience's terminal mental model and scales to the whole registry; the least decorative of the three, and it hides the short link on narrow screens",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-live-cards.html",
+      "title": "Live cards",
+      "tradeoff": "Most scannable and the easiest to tap on a phone; costs vertical space and turns into a long scroll past six designs",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-recent-hero.html",
+      "title": "Recent hero",
+      "tradeoff": "Strongest for the common single-design case; treats the newest registration as the chosen one and demotes parity to a footnote",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}
