@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createCanvasRegistry } from './config.js';
 import { createCanvasProxy } from './proxy.js';
-import { createControlPlane, registerCanvas, renewCanvas, unregisterCanvas } from './control.js';
+import { canvasCode, createControlPlane, registerCanvas, renewCanvas, unregisterCanvas } from './control.js';
 import {
   defaultDiscoveryPath, EndpointBusyError, isProcessAlive, probeOwner,
   readDiscovery, removeDiscovery, writeDiscovery,
@@ -30,10 +30,11 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   discoveryPath = defaultDiscoveryPath(), isAlive = isProcessAlive, probeRecord = probeOwner,
   fetchImpl = fetch, createControl = createControlPlane, maxRegistrations }) {
   const registry = createCanvasRegistry();
-  // Short capability for the canvas this session registers. It is re-minted on
-  // every registration, so a rotated canvas gets its own link instead of
-  // inheriting one that pointed at the canvas it replaced.
-  let shortCode = randomBytes(8).toString('hex');
+  // Short capability for the canvas this session serves. It is derived from the
+  // canvas token, not minted per process: a rotated canvas gets its own link
+  // instead of inheriting one that pointed at the canvas it replaced, and the link
+  // survives a handover to another session serving the same canvas.
+  let shortCode = canvasCode(randomBytes(8).toString('hex'));
   // Per-process identity: the record an owner publishes and the identity a
   // client presents to the owner's control plane are the same session marker.
   const instanceId = randomBytes(12).toString('base64url');
@@ -332,7 +333,7 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       if (disposed) return status();
       const target = registry.register(url);
       if (enable) enabled = true;
-      shortCode = randomBytes(8).toString('hex');
+      shortCode = canvasCode(target.token);
       proxy?.setTarget(target, shortCode);
       return enabled ? ensure(generation) : status();
     },

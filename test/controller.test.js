@@ -907,3 +907,37 @@ test('one unanswered renewal is enough to detach, and an answering owner never i
   assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=3`)).status, 200,
     'the canvas keeps forwarding through the hiccup');
 });
+
+// A link the user already has open must outlive the process that minted it.
+// Minting the code per process meant every handover silently invalidated it.
+test('a canvas keeps its short link across a handover, and reopening it keeps it too', async t => {
+  const { path } = await scratch(t, 'stable-code');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const owner = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const port = opened.port;
+  const client = createController({
+    config: { ...config, port, leaseTtlMs: 400, leaseRenewMs: 100 }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  const canvasUrl = `${clientOrigin}/${clientCanvasToken}/?view=2`;
+  const attached = await client.openCanvas(canvasUrl);
+  const code = attached.shortUrl.split('/s/')[1];
+  assert.equal((await lanRequest(port, `/s/${code}`)).status, 302, 'the owner redirects the link');
+
+  // The same canvas opened again by the same session is the same link: a link is
+  // a capability for a canvas, not for a moment in time.
+  assert.equal((await client.openCanvas(canvasUrl)).shortUrl, attached.shortUrl,
+    'reopening the same canvas never invalidates the link already shared');
+
+  await owner.shutdown();
+  assert.equal(await settleFor(() => client.status().role === 'owner', 4000), true);
+  const redirected = await lanRequest(port, `/s/${code}`);
+  assert.equal(redirected.status, 302, 'the link survives the process that minted it');
+  assert.equal(redirected.headers.location, `${config.publicOrigin}/${clientCanvasToken}/?view=2`,
+    'and it still points at the same canvas under the new owner');
+  assert.equal(client.status().shortUrl, attached.shortUrl, 'the session advertises the same link');
+});

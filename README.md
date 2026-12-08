@@ -12,7 +12,7 @@ No tunnels, no Tailscale, one stable address.
 
 - Keeps **one fixed LAN address** for a canvas whose real port and token change every time you reopen it.
 - Shares that address between **concurrent Pi sessions**. The first session owns the listener and the other sessions attach to it, so a second design stays reachable instead of failing to bind.
-- Gives **every live canvas its own short link** (`http://LAN_IP:PORT/s/<16-hex>`) in the sidebar card, and lists what is live at `http://LAN_IP:PORT/`. A link is stable while that canvas is registered and disappears with it, so two sessions never fight over one link. The full tokenized URL is still printed by `/canvas-lan:status` and in tool output.
+- Gives **every live canvas its own short link** (`http://LAN_IP:PORT/s/<16-hex>`) in the sidebar card, and lists what is live at `http://LAN_IP:PORT/`. A link belongs to the canvas, not to the process serving it, so it survives another session taking the endpoint over and never fights with a sibling over one link. The full tokenized URL is still printed by `/canvas-lan:status` and in tool output.
 - Proxies the canvas over the LAN with guarded upstream forwarding: exact Host/Origin rules, token paths, SSE streaming, and no forwarded-header trust.
 - **Never advertises a dead link.** The registration is probed before a link is shown, and an attached registration is held by a lease that lapses if its session stops renewing; either way a canvas that stopped answering is revoked.
 - **Explains an empty port.** With nothing live, a request shows a short page saying the canvas is not running instead of a bare `Bad Gateway`.

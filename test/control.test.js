@@ -531,3 +531,19 @@ test('registerCanvas refuses a forged or cross-origin answer', async t => {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }
 });
+
+test('a short code belongs to the canvas token, not to the registration moment', async t => {
+  const { p } = await plane(t);
+  const register = url => controlRequest(p.port, '/register', {
+    auth: secret, method: 'POST', body: JSON.stringify({ url, instanceId }),
+  });
+  const first = JSON.parse((await register(canvasUrl)).text);
+  const again = JSON.parse((await register(canvasUrl)).text);
+  assert.equal(again.shortUrl, first.shortUrl,
+    're-registering the same canvas keeps the link already shared');
+  assert.notEqual(again.canvasId, first.canvasId, 'the registration itself is new');
+
+  const other = JSON.parse((await register('http://127.0.0.1:40124/z'.concat('z'.repeat(31), '/?view=2'))).text);
+  assert.notEqual(other.shortUrl, first.shortUrl, 'two canvases never share a link');
+  assert.match(other.shortUrl, /^http.*\/s\/[0-9a-f]{16}$/);
+});
