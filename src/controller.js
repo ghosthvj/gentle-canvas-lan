@@ -97,6 +97,18 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   const stopLease = () => {
     if (lease) { clearInterval(lease); lease = null; }
   };
+  // Recovery delays are capped, not capped in count: a session that lost the bind
+  // must never become a LAN-less process waiting for a human, and another session
+  // winning the endpoint is an ordinary outcome this loop resolves by attaching.
+  const RECOVERY_DELAYS = [250, 500, 1000, 2000, 5000];
+  const pause = ms => new Promise(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
+  const recover = async ticket => {
+    for (let attempt = 0; enabled && !disposed && ticket === generation; attempt++) {
+      const state = await ensure(ticket).catch(() => null);
+      if (state?.running) return;
+      await pause(RECOVERY_DELAYS[Math.min(attempt, RECOVERY_DELAYS.length - 1)]);
+    }
+  };
   const startLease = attached => {
     stopLease();
     if (!attached?.canvasId || !attached.record) return;
@@ -113,9 +125,11 @@ export function createController({ config, createProxy = createCanvasProxy, prob
           if (++misses < 2) return;
           stopLease();
           // Stop advertising a registration nobody renews, then try to take the
-          // endpoint over ourselves — that is the re-resolution S14 requires.
+          // endpoint over ourselves. A refused bind is retried rather than
+          // swallowed: the sibling that won the race is attached to on the next
+          // attempt, and a foreign listener is waited out until it lets go.
           client = null;
-          if (enabled && !disposed) void ensure(generation).catch(() => {});
+          if (enabled && !disposed) void recover(generation);
         });
     }, every);
     lease.unref?.();
