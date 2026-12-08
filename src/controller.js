@@ -92,8 +92,9 @@ export function createController({ config, createProxy = createCanvasProxy, prob
     };
   };
   // The owner admits a registration as a lease, so the client has to keep it
-  // alive. A failed renewal means the owner is gone: after two misses the dead
-  // registration is dropped and the session tries to take the endpoint over.
+  // alive. A renewal that failed is only a suspicion: the owner answers its own
+  // health route, so one loopback probe replaces the blind interval that used to
+  // be spent waiting for a second miss.
   const stopLease = () => {
     if (lease) { clearInterval(lease); lease = null; }
   };
@@ -102,27 +103,36 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   // winning the endpoint is an ordinary outcome this loop resolves by attaching.
   const RECOVERY_DELAYS = [250, 500, 1000, 2000, 5000];
   const pause = ms => new Promise(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
+  // One recovery loop per session: an overlapping lease tick may detach again
+  // while a probe is in flight, and two loops would fight over the same port.
+  let recovering = false;
   const recover = async ticket => {
-    for (let attempt = 0; enabled && !disposed && ticket === generation; attempt++) {
-      const state = await ensure(ticket).catch(() => null);
-      if (state?.running) return;
-      await pause(RECOVERY_DELAYS[Math.min(attempt, RECOVERY_DELAYS.length - 1)]);
+    if (recovering) return;
+    recovering = true;
+    try {
+      for (let attempt = 0; enabled && !disposed && ticket === generation; attempt++) {
+        const state = await ensure(ticket).catch(() => null);
+        if (state?.running) return;
+        await pause(RECOVERY_DELAYS[Math.min(attempt, RECOVERY_DELAYS.length - 1)]);
+      }
+    } finally {
+      recovering = false;
     }
   };
   const startLease = attached => {
     stopLease();
     if (!attached?.canvasId || !attached.record) return;
     const ttl = config.leaseTtlMs ?? 30000;
-    const every = Math.max(25, Math.min(config.leaseRenewMs ?? 10000, Math.floor(ttl / 2)));
-    let misses = 0;
+    const every = Math.max(25, Math.min(config.leaseRenewMs ?? 3000, Math.floor(ttl / 2)));
     lease = setInterval(() => {
       void renewCanvas(attached.record, attached.canvasId, instanceId, { fetchImpl })
         .then(ok => ok, () => false)
-        .then(ok => {
-          if (ok) { misses = 0; return; }
-          // Two misses, not one: a single hiccup must not detach a session that
-          // is still attached. Two means the owner is gone.
-          if (++misses < 2) return;
+        .then(async ok => {
+          if (ok) return;
+          // A renewal can fail for a bucket limit, a timeout or a busy loopback
+          // socket while the owner is perfectly alive. Witness it instead of
+          // counting: an owner that answers health is never declared gone.
+          if (await probeRecord(attached.record).catch(() => false)) return;
           stopLease();
           // Stop advertising a registration nobody renews, then try to take the
           // endpoint over ourselves. A refused bind is retried rather than

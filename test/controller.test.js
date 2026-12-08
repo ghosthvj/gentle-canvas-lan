@@ -709,7 +709,7 @@ test('a record whose pid is dead is withdrawn instead of being trusted', async t
   assert.equal(occupied.listening, true, 'the foreign listener is untouched');
 });
 
-test('a client that loses its owner takes the endpoint over after two missed renewals', async t => {
+test('a client that loses its owner takes the endpoint over on the first unanswered renewal', async t => {
   const { path } = await scratch(t, 'takeover');
   const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
   const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
@@ -853,4 +853,57 @@ test('stop during recovery cancels the retries for good', async t => {
   assert.equal(client.status().role, null);
   await assert.rejects(lanRequest(port, `/${clientCanvasToken}/?view=2`),
     'the stopped session never binds the endpoint again');
+});
+
+// Counting blind misses makes the client wait a second interval for evidence it
+// could have asked for on the first one: the owner answers health or it does not.
+test('one unanswered renewal is enough to detach, and an answering owner never is', async t => {
+  const { path } = await scratch(t, 'probe-miss');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  // A dead owner: the first renewal fails and the health probe confirms it is gone.
+  const dead = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  const deadOpened = await dead.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const renewals = [];
+  const heir = createController({
+    config: { ...config, port: deadOpened.port, leaseTtlMs: 400, leaseRenewMs: 100 },
+    discoveryPath: path,
+    fetchImpl: (url, init) => {
+      if (String(url).endsWith('/renew')) renewals.push(String(url));
+      return fetch(url, init);
+    },
+  });
+  t.after(() => heir.shutdown());
+  await heir.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+  await dead.shutdown();
+  assert.equal(await settleFor(() => heir.status().role === 'owner', 4000), true,
+    'the client takes the endpoint over');
+  assert.equal(renewals.length, 1,
+    'one failed renewal plus one health probe replaces the blind second wait');
+
+  // A live owner whose renewal hiccups: the probe answers, so the registration is
+  // kept — no detach, no unregister, no re-register with a new link.
+  const live = createController({ config, discoveryPath: path });
+  const opened = await live.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const probes = [];
+  const flaky = createController({
+    config: { ...config, port: opened.port, leaseTtlMs: 30000, leaseRenewMs: 100 },
+    discoveryPath: path,
+    fetchImpl: (url, init) => String(url).endsWith('/renew')
+      ? Promise.reject(new Error('transient renew failure'))
+      : fetch(url, init),
+    probeRecord: async record => { probes.push(record); return true; },
+  });
+  t.after(async () => { await flaky.shutdown(); await live.shutdown(); });
+  const attached = await flaky.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=3`);
+  assert.equal(attached.role, 'client');
+  await new Promise(resolve => setTimeout(resolve, 450));
+  assert.ok(probes.length >= 2, 'every failed renewal is resolved by asking the owner');
+  assert.equal(flaky.status().role, 'client', 'an answering owner keeps the client attached');
+  assert.equal(flaky.status().shortUrl, attached.shortUrl,
+    'a hiccup never costs the registration, so the advertised link survives it');
+  assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=3`)).status, 200,
+    'the canvas keeps forwarding through the hiccup');
 });

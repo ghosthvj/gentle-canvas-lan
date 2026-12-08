@@ -55,7 +55,7 @@ It writes `~/.config/gentle-canvas-lan/config.json` (mode `0600`, atomic replace
 | Max body size | `GENTLE_CANVAS_LAN_MAX_BODY_BYTES` | Optional cap in bytes for request bodies forwarded to the canvas. Defaults to `52428800` (50 MB). |
 | Max connections | `GENTLE_CANVAS_LAN_MAX_CONNECTIONS` | Optional cap on concurrent client connections. Defaults to `64`. |
 | Lease TTL | `GENTLE_CANVAS_LAN_LEASE_TTL_MS` | How long an attached session's registration survives without a renewal, in milliseconds. Defaults to `30000`. |
-| Lease renewal | `GENTLE_CANVAS_LAN_LEASE_RENEW_MS` | How often an attached session renews its lease. Clamped below the TTL. Defaults to `10000`. |
+| Lease renewal | `GENTLE_CANVAS_LAN_LEASE_RENEW_MS` | How often an attached session renews its lease. Clamped below the TTL. Defaults to `3000`. |
 
 Environment variables win per key over saved values.
 

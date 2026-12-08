@@ -14,7 +14,7 @@ validates both.
 | `GENTLE_CANVAS_LAN_MAX_BODY_BYTES` | no | Cap on request bodies forwarded upstream. Defaults to `52428800` (50 MB). |
 | `GENTLE_CANVAS_LAN_MAX_CONNECTIONS` | no | Cap on concurrent client sockets. Defaults to `64`. |
 | `GENTLE_CANVAS_LAN_LEASE_TTL_MS` | no | Lifetime of an attached session's registration without renewal. Defaults to `30000`. |
-| `GENTLE_CANVAS_LAN_LEASE_RENEW_MS` | no | How often an attached session renews its lease, clamped below the TTL. Defaults to `10000`. |
+| `GENTLE_CANVAS_LAN_LEASE_RENEW_MS` | no | How often an attached session renews its lease, clamped below the TTL. Defaults to `3000`. |
 
 Hostnames, wildcard or unspecified addresses (`0.0.0.0`, `::`), multicast addresses
 and scoped IPv6 literals are rejected; loopback is allowed for tests or a reverse
