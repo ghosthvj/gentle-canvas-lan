@@ -104,12 +104,15 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   // winning the endpoint is an ordinary outcome this loop resolves by attaching.
   const RECOVERY_DELAYS = [250, 500, 1000, 2000, 5000];
   const pause = ms => new Promise(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
-  // One recovery loop per session: an overlapping lease tick may detach again
-  // while a probe is in flight, and two loops would fight over the same port.
-  let recovering = false;
+  // One recovery loop per generation: an overlapping lease tick may detach again
+  // while a probe is in flight, and two loops would fight over the same port. The
+  // guard names the generation it recovers, never the session, so a loop still
+  // sleeping under a generation that was stopped and reopened cannot silence the
+  // loop the new generation needs.
+  let recovering = null;
   const recover = async ticket => {
-    if (recovering) return;
-    recovering = true;
+    if (recovering === ticket) return;
+    recovering = ticket;
     try {
       for (let attempt = 0; enabled && !disposed && ticket === generation; attempt++) {
         const state = await ensure(ticket).catch(() => null);
@@ -117,7 +120,7 @@ export function createController({ config, createProxy = createCanvasProxy, prob
         await pause(RECOVERY_DELAYS[Math.min(attempt, RECOVERY_DELAYS.length - 1)]);
       }
     } finally {
-      recovering = false;
+      if (recovering === ticket) recovering = null;
     }
   };
   const startLease = attached => {
