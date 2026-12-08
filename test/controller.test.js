@@ -941,3 +941,39 @@ test('a canvas keeps its short link across a handover, and reopening it keeps it
     'and it still points at the same canvas under the new owner');
   assert.equal(client.status().shortUrl, attached.shortUrl, 'the session advertises the same link');
 });
+
+// A probe that answers only proves the owner is alive. It does not extend the lease,
+// and the owner still revokes a registration nobody renews: staying "attached" to a
+// dead registration is worse than detaching, because the link keeps being advertised.
+test('a renewing failure against a live owner restores the lease instead of advertising it dead', async t => {
+  const { path } = await scratch(t, 'lease-restore');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const restores = [];
+  const owner = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  t.after(() => owner.shutdown()); // this owner must outlive the assertions
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const client = createController({
+    config: { ...config, port: opened.port, leaseTtlMs: 400, leaseRenewMs: 100 }, discoveryPath: path,
+    fetchImpl: (url, init) => {
+      if (String(url).endsWith('/renew')) return Promise.reject(new Error('renewal rejected'));
+      if (String(url).endsWith('/register')) restores.push(String(url));
+      return fetch(url, init);
+    },
+  });
+  t.after(() => client.shutdown());
+  const attached = await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+  assert.equal(attached.role, 'client');
+
+  // The renewal route stays broken for good while the owner keeps answering health,
+  // so its TTL expires the registration unless the client puts it back.
+  await new Promise(resolve => setTimeout(resolve, 700));
+  assert.ok(restores.length >= 2, 'a lease that is not being renewed is restored, not just missed');
+  assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=2`)).status, 200,
+    'the restored registration keeps forwarding, so the advertised link is alive');
+  assert.equal(client.status().role, 'client', 'restoring the lease never detaches the session');
+  assert.equal(client.status().shortUrl, attached.shortUrl,
+    'and the restored registration advertises the same link');
+});

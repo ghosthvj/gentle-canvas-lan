@@ -125,29 +125,63 @@ export function createController({ config, createProxy = createCanvasProxy, prob
     if (!attached?.canvasId || !attached.record) return;
     const ttl = config.leaseTtlMs ?? 30000;
     const every = Math.max(25, Math.min(config.leaseRenewMs ?? 3000, Math.floor(ttl / 2)));
+    let hiccups = 0;
     lease = setInterval(() => {
       void renewCanvas(attached.record, attached.canvasId, instanceId, { fetchImpl })
         .then(ok => ok, () => false)
         .then(async ok => {
-          if (ok) return;
+          if (ok) { hiccups = 0; return; }
           // A renewal can fail for a bucket limit, a timeout or a busy loopback
           // socket while the owner is perfectly alive. Witness it instead of
           // counting: an owner that answers health is never declared gone.
-          if (await probeRecord(attached.record).catch(() => false)) return;
-          stopLease();
-          // Stop advertising a registration nobody renews, then try to take the
-          // endpoint over ourselves. A refused bind is retried rather than
-          // swallowed: the sibling that won the race is attached to on the next
-          // attempt, and a foreign listener is waited out until it lets go.
-          client = null;
-          if (enabled && !disposed) void recover(generation);
+          if (!await probeRecord(attached.record).catch(() => false)) return detach(attached);
+          // An answering owner still revokes a registration nobody renews, so a
+          // lease that keeps failing cannot be waited on: two confirmed hiccups is
+          // the point to put the registration back instead of advertising a link
+          // the owner is about to drop. One hiccup never costs a re-registration.
+          if (++hiccups < 2) return;
+          hiccups = 0;
+          if (!await restoreRegistration()) detach(attached);
         });
     }, every);
     lease.unref?.();
   };
+  // A detach is only ever the death of *this* registration: a rotation that
+  // replaced it while the tick was in flight already owns a fresh lease.
+  const detach = attached => {
+    if (!client || client.canvasId !== attached.canvasId) return;
+    stopLease();
+    // Stop advertising a registration nobody renews, then try to take the
+    // endpoint over ourselves. A refused bind is retried rather than swallowed:
+    // the sibling that won the race is attached to on the next attempt, and a
+    // foreign listener is waited out until it lets go.
+    client = null;
+    if (enabled && !disposed) void recover(generation);
+  };
+  // A lease the owner no longer holds cannot be renewed back to life: the book is
+  // the authority, so the client registers again. The same instance replaces its
+  // own entry, so nothing is displaced and the canvas keeps the link it had.
+  const restoreRegistration = async () => {
+    const attached = client;
+    if (!attached?.canvasId || !attached.record) return false;
+    try {
+      const answer = await registerCanvas(attached.record, attached.registeredUrl, instanceId, { fetchImpl });
+      // A stop or a rotation that landed while this was pending wins: the
+      // registration just committed is withdrawn instead of advertised by nobody.
+      if (!client || client.canvasId !== attached.canvasId || !enabled || disposed) {
+        await unregisterCanvas(attached.record, answer.canvasId, instanceId, { fetchImpl }).catch(() => {});
+        return false;
+      }
+      client = { ...attached, ...answer };
+      startLease(client);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   // Client detach is best-effort: an owner that already lost this session must
-  // not fail the caller's stop, and the lease reaper (next slice) covers the
-  // silent-death case anyway. Record removal gets the same tolerance: a
+  // not fail the caller's stop, and the lease reaper covers the silent-death case
+  // anyway. Record removal gets the same tolerance: a
   // directory whose permissions changed under a live session must not cost
   // the release of the listeners. Listener stops are the opposite: a genuine
   // stop failure surfaces, but only after every release step has been
