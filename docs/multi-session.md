@@ -73,7 +73,7 @@ one renewal interval after the owner disappears. `stop` cancels the retries for 
 | Record missing or for another address | The port belongs to something else. The notice names the error code and the address; nothing is killed and nothing is taken over. |
 | Record present, pid dead or control plane silent | Reported as such, naming the pid. The record is removed only when that pid is verifiably dead. |
 | Client stopped | Unregisters and leaves the owner serving. |
-| Owner stopped or shut down | The record is withdrawn, so the next session can become the owner. |
+| Owner stopped, shut down or killed | The record is withdrawn (or proved stale), and a client that was attached takes the endpoint over on its own within about one renewal interval — no command, no restart. |
 | Configuration directory not writable | The owner still serves its own canvas, `/canvas-lan:status` warns that the record could not be written, and other sessions cannot attach. |
 
 ## Exposure
