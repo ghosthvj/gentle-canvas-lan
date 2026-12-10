@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.1] - 2026-12-10
 
 - **Losing the endpoint to another session no longer strands a session.** A client whose
   takeover bind was refused used to drop its registration, keep no listener and never
