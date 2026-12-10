@@ -168,3 +168,67 @@ test('a dead owner record is never mistaken for a live one', { timeout: 20000 },
   assert.equal(state.role, 'owner', 'a dead owner record never blocks the endpoint');
   assert.equal((await get(port, `/${token}/d/survivor/?view=1`)).body, 'survivor-canvas');
 });
+
+// The window a user actually feels: from the owner dying to the endpoint serving
+// again, with the shipped lease timing and no test-only knobs. It was 20 061 ms
+// when the owner's death was only noticed after two blind misses.
+test('a killed owner hands the endpoint over in one renewal interval', { timeout: 30000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'canvas-lan-handover-'));
+  const discoveryPath = join(dir, 'lan-proxy.json');
+  const scriptPath = join(dir, 'owner.mjs');
+  await writeFile(scriptPath, ownerScript);
+  const port = await freePort();
+  const publicOrigin = `http://127.0.0.1:${port}`;
+
+  const child = spawn(process.execPath, [scriptPath, String(port), discoveryPath, publicOrigin], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  t.after(async () => {
+    child.stdin.end();
+    child.kill('SIGTERM');
+    // SIGKILL leaves exitCode null while the process is verifiably gone, so the
+    // wait has to consider the signal too or it waits for an exit already seen.
+    if (child.exitCode === null && child.signalCode === null) await once(child, 'exit');
+    await rm(dir, { recursive: true, force: true });
+  });
+  await new Promise((resolve, reject) => {
+    let buffer = '';
+    const timer = setTimeout(() => reject(new Error('the owner never reported its port')), 20000);
+    child.stdout.on('data', chunk => {
+      buffer += chunk;
+      if (buffer.includes('\n')) { clearTimeout(timer); resolve(); }
+    });
+  });
+
+  const upstream = http.createServer((_req, res) => res.end('client-canvas'));
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections(); }));
+  const token = 'h'.repeat(16);
+  const path = `/${token}/d/handover/?view=1`;
+  // Shipped defaults: no lease timing is injected here on purpose.
+  const client = createController({ config: { host: '127.0.0.1', port, publicOrigin }, discoveryPath });
+  t.after(() => client.shutdown());
+  const attached = await client.openCanvas(`http://127.0.0.1:${upstream.address().port}${path}`);
+  assert.equal(attached.role, 'client');
+  assert.equal((await get(port, path)).body, 'client-canvas');
+  const code = attached.shortUrl.slice(publicOrigin.length);
+
+  child.kill('SIGKILL');
+  await once(child, 'exit');
+  const killedAt = Date.now();
+  let recovered = null;
+  while (Date.now() - killedAt < 8000) {
+    try {
+      const answer = await get(port, path);
+      if (answer.status === 200) { recovered = Date.now() - killedAt; break; }
+    } catch { /* the endpoint has no listener until a session takes it over */ }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+
+  assert.notEqual(recovered, null, 'the endpoint serves again without any command');
+  assert.equal(client.status().role, 'owner', 'the surviving session owns what it took over');
+  assert.ok(recovered < 4000, `one renewal interval, not twenty seconds (measured ${recovered} ms)`);
+  assert.equal((await get(port, code)).status, 302, 'the link shared before the crash still resolves');
+  assert.equal((await get(port, code)).headers.location, `${publicOrigin}${path}`);
+});

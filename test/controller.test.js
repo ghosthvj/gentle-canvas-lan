@@ -709,7 +709,7 @@ test('a record whose pid is dead is withdrawn instead of being trusted', async t
   assert.equal(occupied.listening, true, 'the foreign listener is untouched');
 });
 
-test('a client that loses its owner takes the endpoint over after two missed renewals', async t => {
+test('a client that loses its owner takes the endpoint over on the first unanswered renewal', async t => {
   const { path } = await scratch(t, 'takeover');
   const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
   const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
@@ -733,4 +733,211 @@ test('a client that loses its owner takes the endpoint over after two missed ren
   assert.equal(state.role, 'owner', 'the client takes the endpoint over once the owner is gone');
   assert.equal((await lanRequest(port, `/${clientCanvasToken}/?view=2`)).status, 200,
     'its own canvas is served by the listener it now owns');
+});
+
+// A takeover that loses the bind is the one handover outcome nothing used to
+// survive: the session dropped its registration, failed to bind and stayed LAN-less
+// until a human ran a command. Recovery has to re-decide on evidence instead.
+const settleFor = async (predicate, timeoutMs = 5000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  return predicate();
+};
+const occupy = async port => {
+  const server = http.createServer((_req, res) => res.end('foreign-listener'));
+  const failed = new Promise((_, reject) => server.once('error', reject));
+  server.listen(port, '127.0.0.1');
+  await Promise.race([once(server, 'listening'), failed]);
+  return server;
+};
+
+test('a client whose takeover bind hits a foreign listener keeps recovering', async t => {
+  const { path } = await scratch(t, 'recover-retry');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const owner = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const port = opened.port;
+  const client = createController({
+    config: { ...config, port, leaseTtlMs: 400, leaseRenewMs: 100 }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  assert.equal((await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`)).role, 'client');
+
+  await owner.shutdown();
+  // Another program grabs the freed endpoint before the client's misses fire, so
+  // the takeover bind is refused and there is no owner record to attach to.
+  const foreign = await occupy(port);
+  t.after(async () => { if (foreign.listening) await new Promise(resolve => foreign.close(resolve)); });
+
+  assert.equal(await settleFor(() => client.status().running === false), true,
+    'nothing is served while the endpoint belongs to someone else');
+  assert.equal(client.status().role, null);
+
+  // The endpoint frees later. No command, no design open: the session must take it
+  // over on its own, because a lost bind is a delay and never a terminal state.
+  await new Promise(resolve => foreign.close(resolve));
+  assert.equal(await settleFor(() => client.status().role === 'owner'), true,
+    'the recovering session takes the endpoint over once the port frees');
+  assert.equal((await lanRequest(port, `/${clientCanvasToken}/?view=2`)).status, 200,
+    'the recovered session serves its own canvas');
+});
+
+test('a recovering client attaches to the sibling that won the endpoint', async t => {
+  const { path } = await scratch(t, 'recover-attach');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  const [winnerUpstream, winnerOrigin] = await listenUpstream((_req, res) => res.end('winner-canvas'));
+  t.after(async () => {
+    await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); await closeUpstream(winnerUpstream);
+  });
+
+  const owner = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const port = opened.port;
+  const client = createController({
+    config: { ...config, port, leaseTtlMs: 400, leaseRenewMs: 100 }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  assert.equal((await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`)).role, 'client');
+
+  await owner.shutdown();
+  const foreign = await occupy(port);
+  assert.equal(await settleFor(() => client.status().running === false), true);
+
+  // The foreign listener gives way to a real sibling session, which publishes the
+  // record the loser could not see when its own bind was refused.
+  await new Promise(resolve => foreign.close(resolve));
+  const winner = createController({ config: { ...config, port, leaseTtlMs: 400 }, discoveryPath: path });
+  t.after(() => winner.shutdown());
+  assert.equal((await winner.openCanvas(`${winnerOrigin}/${'w'.repeat(32)}/?view=9`)).role, 'owner');
+
+  assert.equal(await settleFor(() => client.status().role === 'client'), true,
+    'a live owner that publishes its record is attached to, not fought over');
+  assert.equal(client.status().ownerPid, process.pid);
+  assert.equal((await lanRequest(port, `/${clientCanvasToken}/?view=2`)).body, 'client-canvas',
+    'the recovered client is served through the sibling that won the endpoint');
+});
+
+test('stop during recovery cancels the retries for good', async t => {
+  const { path } = await scratch(t, 'recover-stop');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const owner = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const port = opened.port;
+  const client = createController({
+    config: { ...config, port, leaseTtlMs: 400, leaseRenewMs: 100 }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+
+  await owner.shutdown();
+  const foreign = await occupy(port);
+  t.after(async () => { if (foreign.listening) await new Promise(resolve => foreign.close(resolve)); });
+  assert.equal(await settleFor(() => client.status().running === false), true);
+
+  await client.stop();
+  await new Promise(resolve => foreign.close(resolve));
+  // Several recovery delays later, a stopped session must still be stopped: the
+  // ticket, not the retry loop, decides whether a takeover may happen.
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.equal(client.status().running, false, 'a stopped session never comes back on its own');
+  assert.equal(client.status().role, null);
+  await assert.rejects(lanRequest(port, `/${clientCanvasToken}/?view=2`),
+    'the stopped session never binds the endpoint again');
+});
+
+// Counting blind misses makes the client wait a second interval for evidence it
+// could have asked for on the first one: the owner answers health or it does not.
+test('one unanswered renewal is enough to detach, and an answering owner never is', async t => {
+  const { path } = await scratch(t, 'probe-miss');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  // A dead owner: the first renewal fails and the health probe confirms it is gone.
+  const dead = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  const deadOpened = await dead.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const renewals = [];
+  const heir = createController({
+    config: { ...config, port: deadOpened.port, leaseTtlMs: 400, leaseRenewMs: 100 },
+    discoveryPath: path,
+    fetchImpl: (url, init) => {
+      if (String(url).endsWith('/renew')) renewals.push(String(url));
+      return fetch(url, init);
+    },
+  });
+  t.after(() => heir.shutdown());
+  await heir.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+  await dead.shutdown();
+  assert.equal(await settleFor(() => heir.status().role === 'owner', 4000), true,
+    'the client takes the endpoint over');
+  assert.equal(renewals.length, 1,
+    'one failed renewal plus one health probe replaces the blind second wait');
+
+  // A live owner whose renewal hiccups: the probe answers, so the registration is
+  // kept — no detach, no unregister, no re-register with a new link.
+  const live = createController({ config, discoveryPath: path });
+  const opened = await live.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const probes = [];
+  const flaky = createController({
+    config: { ...config, port: opened.port, leaseTtlMs: 30000, leaseRenewMs: 100 },
+    discoveryPath: path,
+    fetchImpl: (url, init) => String(url).endsWith('/renew')
+      ? Promise.reject(new Error('transient renew failure'))
+      : fetch(url, init),
+    probeRecord: async record => { probes.push(record); return true; },
+  });
+  t.after(async () => { await flaky.shutdown(); await live.shutdown(); });
+  const attached = await flaky.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=3`);
+  assert.equal(attached.role, 'client');
+  await new Promise(resolve => setTimeout(resolve, 450));
+  assert.ok(probes.length >= 2, 'every failed renewal is resolved by asking the owner');
+  assert.equal(flaky.status().role, 'client', 'an answering owner keeps the client attached');
+  assert.equal(flaky.status().shortUrl, attached.shortUrl,
+    'a hiccup never costs the registration, so the advertised link survives it');
+  assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=3`)).status, 200,
+    'the canvas keeps forwarding through the hiccup');
+});
+
+// A link the user already has open must outlive the process that minted it.
+// Minting the code per process meant every handover silently invalidated it.
+test('a canvas keeps its short link across a handover, and reopening it keeps it too', async t => {
+  const { path } = await scratch(t, 'stable-code');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const owner = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const port = opened.port;
+  const client = createController({
+    config: { ...config, port, leaseTtlMs: 400, leaseRenewMs: 100 }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  const canvasUrl = `${clientOrigin}/${clientCanvasToken}/?view=2`;
+  const attached = await client.openCanvas(canvasUrl);
+  const code = attached.shortUrl.split('/s/')[1];
+  assert.equal((await lanRequest(port, `/s/${code}`)).status, 302, 'the owner redirects the link');
+
+  // The same canvas opened again by the same session is the same link: a link is
+  // a capability for a canvas, not for a moment in time.
+  assert.equal((await client.openCanvas(canvasUrl)).shortUrl, attached.shortUrl,
+    'reopening the same canvas never invalidates the link already shared');
+
+  await owner.shutdown();
+  assert.equal(await settleFor(() => client.status().role === 'owner', 4000), true);
+  const redirected = await lanRequest(port, `/s/${code}`);
+  assert.equal(redirected.status, 302, 'the link survives the process that minted it');
+  assert.equal(redirected.headers.location, `${config.publicOrigin}/${clientCanvasToken}/?view=2`,
+    'and it still points at the same canvas under the new owner');
+  assert.equal(client.status().shortUrl, attached.shortUrl, 'the session advertises the same link');
 });

@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { parseCanvasUrl } from './config.js';
 import { INSTANCE_ID_PATTERN, SECRET_PATTERN } from './discovery.js';
 
@@ -11,6 +11,16 @@ const errors = {
   409: 'Conflict\n', 413: 'Payload Too Large\n', 421: 'Misdirected Request\n',
   429: 'Too Many Requests\n', 500: 'Internal Server Error\n',
 };
+
+/**
+ * A short code is a capability for a canvas, not for the process that minted it:
+ * deriving it from the canvas token is what lets a link outlive a handover, when
+ * another session becomes the owner and mints its own codes. It gives nothing away
+ * that following the link did not already reveal — `/s/<code>` redirects to the
+ * token path — and 64 bits of a hash over 16+ characters of caller entropy is not
+ * the weak side of that pair.
+ */
+export const canvasCode = token => createHash('sha256').update(String(token)).digest('hex').slice(0, 16);
 
 export class RegistrationError extends Error {
   constructor(status) {
@@ -81,9 +91,10 @@ export function createControlPlane({
       canvasId: randomUUID(), instanceId: instance,
       url: parsed.url, origin: parsed.origin, token: parsed.token,
       path: `${location.pathname}${location.search}`,
-      // One code per registration: the endpoint holds a link per live canvas
-      // instead of one pointing at whichever registered last.
-      code: randomBytes(8).toString('hex'),
+      // One code per canvas: the endpoint holds a link per live canvas instead of
+      // one pointing at whichever registered last, and the same canvas keeps its
+      // link when another session takes the endpoint over.
+      code: canvasCode(parsed.token),
       // A registration is a lease, not a fact: a client that stops renewing is
       // reaped instead of being forwarded to forever.
       leaseUntil: Date.now() + leaseTtlMs,

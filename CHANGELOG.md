@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+- **Losing the endpoint to another session no longer strands a session.** A client whose
+  takeover bind was refused used to drop its registration, keep no listener and never
+  retry: it stayed LAN-less until somebody ran a command. Takeover is now a recovery
+  loop with capped backoff that attaches to the session that won the race, waits out a
+  foreign listener and takes the endpoint over once the port frees.
+- **The owner's death is noticed by evidence, not by a second blind wait.** A failed
+  renewal now asks the owner's `/health` before anything is dropped: an answering owner
+  keeps its registration through a hiccup, an owner that cannot answer detaches the
+  client on the spot. The renewal default drops from 10 s to 3 s, so the endpoint is
+  served again about one interval after the owner disappears instead of ~20 s later.
+
+- **The short link belongs to the canvas, not to the session that minted it.** `/s/<code>`
+  is now derived from the canvas token, so it keeps working when another session becomes
+  the owner and reopening the same design no longer invalidates a link already shared.
+  It is still one code per live canvas, still 16 hex characters, and still released when
+  the registration is revoked or reaped.
+
 ## [0.2.0] - 2026-12-07
 
 - **Concurrent Pi sessions share one LAN endpoint.** The first session to bind owns it
