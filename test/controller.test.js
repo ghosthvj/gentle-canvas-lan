@@ -941,3 +941,82 @@ test('a canvas keeps its short link across a handover, and reopening it keeps it
     'and it still points at the same canvas under the new owner');
   assert.equal(client.status().shortUrl, attached.shortUrl, 'the session advertises the same link');
 });
+
+// A probe that answers only proves the owner is alive. It does not extend the lease,
+// and the owner still revokes a registration nobody renews: staying "attached" to a
+// dead registration is worse than detaching, because the link keeps being advertised.
+test('a renewing failure against a live owner restores the lease instead of advertising it dead', async t => {
+  const { path } = await scratch(t, 'lease-restore');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const restores = [];
+  const owner = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  t.after(() => owner.shutdown()); // this owner must outlive the assertions
+  const opened = await owner.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const client = createController({
+    config: { ...config, port: opened.port, leaseTtlMs: 400, leaseRenewMs: 100 }, discoveryPath: path,
+    fetchImpl: (url, init) => {
+      if (String(url).endsWith('/renew')) return Promise.reject(new Error('renewal rejected'));
+      if (String(url).endsWith('/register')) restores.push(String(url));
+      return fetch(url, init);
+    },
+  });
+  t.after(() => client.shutdown());
+  const attached = await client.openCanvas(`${clientOrigin}/${clientCanvasToken}/?view=2`);
+  assert.equal(attached.role, 'client');
+
+  // The renewal route stays broken for good while the owner keeps answering health,
+  // so its TTL expires the registration unless the client puts it back.
+  await new Promise(resolve => setTimeout(resolve, 700));
+  assert.ok(restores.length >= 2, 'a lease that is not being renewed is restored, not just missed');
+  assert.equal((await lanRequest(opened.port, `/${clientCanvasToken}/?view=2`)).status, 200,
+    'the restored registration keeps forwarding, so the advertised link is alive');
+  assert.equal(client.status().role, 'client', 'restoring the lease never detaches the session');
+  assert.equal(client.status().shortUrl, attached.shortUrl,
+    'and the restored registration advertises the same link');
+});
+
+// The recovery guard has to belong to the generation it recovers, not to the
+// session: a loop sleeping under a generation that was stopped and replaced must
+// never silence the loop the new generation needs.
+test('a recovery still sleeping from a stopped generation never suppresses the next one', async t => {
+  const { path } = await scratch(t, 'stale-recovery');
+  const [ownerUpstream, ownerOrigin] = await listenUpstream((_req, res) => res.end('owner-canvas'));
+  const [clientUpstream, clientOrigin] = await listenUpstream((_req, res) => res.end('client-canvas'));
+  t.after(async () => { await closeUpstream(ownerUpstream); await closeUpstream(clientUpstream); });
+
+  const first = createController({ config: { ...config, leaseTtlMs: 400 }, discoveryPath: path });
+  const opened = await first.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/demo/?view=1`);
+  const port = opened.port;
+  const client = createController({
+    config: { ...config, port, leaseTtlMs: 400, leaseRenewMs: 100 }, discoveryPath: path,
+  });
+  t.after(() => client.shutdown());
+  const canvasUrl = `${clientOrigin}/${clientCanvasToken}/?view=2`;
+  await client.openCanvas(canvasUrl);
+
+  await first.shutdown();
+  const foreign = await occupy(port);
+  // Far enough into the backoff that the loop sits in its longest sleep (5 s),
+  // which is the window a stale guard could silence a new generation for.
+  await new Promise(resolve => setTimeout(resolve, 4500));
+  assert.equal(client.status().running, false, 'the session is waiting between attempts');
+
+  await client.stop();
+  await new Promise(resolve => foreign.close(resolve));
+  const second = createController({ config: { ...config, port, leaseTtlMs: 400 }, discoveryPath: path });
+  t.after(() => second.shutdown());
+  assert.equal((await second.openCanvas(`${ownerOrigin}/${ownerCanvasToken}/d/second/?view=3`)).role, 'owner',
+    'a sibling takes the endpoint that was just freed');
+  assert.equal((await client.openCanvas(canvasUrl, { enable: true })).role, 'client',
+    'the reopened session attaches to the new owner');
+  await second.shutdown();
+
+  // The new owner dies while the old loop is still asleep. The session must recover
+  // again; the stale loop cannot be the reason it stays LAN-less.
+  assert.equal(await settleFor(() => client.status().role === 'owner', 3000), true,
+    'the detached session recovers instead of inheriting a stale guard');
+  assert.equal((await lanRequest(port, `/${clientCanvasToken}/?view=2`)).status, 200);
+});
