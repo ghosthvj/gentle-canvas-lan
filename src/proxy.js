@@ -40,8 +40,9 @@ function safeEqual(a, b) {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-// A short code is minted per registration, so the endpoint can hold one per live
-// canvas instead of one for whichever canvas registered last.
+// A short code belongs to a canvas — the control plane derives it from the canvas
+// token — so the endpoint can hold one per live canvas instead of one for whichever
+// canvas registered last, and the link survives a change of owner.
 const CODE = /^[A-Za-z0-9_-]{16,128}$/;
 function validateCode(code) {
   if (typeof code !== 'string' || !CODE.test(code)) throw new Error('Invalid short code');
@@ -290,8 +291,8 @@ export function createCanvasProxy({ host, port, publicOrigin, maxBodyBytes = 50 
       return res.end(body);
     }
     if ((req.url ?? '').startsWith('/s/')) {
-      // Each code resolves to the registration it was minted for, so two live
-      // canvases keep two links instead of fighting over one.
+      // Each code resolves to the canvas it belongs to, so two live canvases keep
+      // two links instead of fighting over one.
       const found = entryByCode((req.url ?? '').split('?')[0].slice(3));
       if (!found?.path || req.method !== 'GET') return fail(target ? 404 : 502);
       res.writeHead(302, { location: `${publicOrigin}${found.path}`, 'cache-control': 'no-store' });
