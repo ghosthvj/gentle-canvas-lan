@@ -43,7 +43,7 @@ statuses that echo nothing: no URL, no token, no secret.
 
 A registration is a lease, not a fact. `GENTLE_CANVAS_LAN_LEASE_TTL_MS` (default
 `30000`) is how long it survives without a renewal, and
-`GENTLE_CANVAS_LAN_LEASE_RENEW_MS` (default `10000`, clamped below the TTL) is how often
+`GENTLE_CANVAS_LAN_LEASE_RENEW_MS` (default `3000`, clamped below the TTL) is how often
 the client renews.
 
 When a lease lapses the owner releases the entry from the routing table, so forwarding,
@@ -52,8 +52,18 @@ dies without unregistering.
 
 The owner's own canvas is not a leased registration and never expires.
 
-A client that misses two renewals in a row treats the owner as gone: it stops
-advertising its link and tries to take the endpoint over itself.
+A renewal that fails is a suspicion, not a verdict. The client asks the owner's own
+`GET /health` on the control plane: an owner that answers keeps the registration, so a
+hiccup (a timeout, a throttled address, a busy loopback socket) never detaches a live
+session. An owner that does not answer is gone: the client stops advertising its link
+and tries to take the endpoint over itself.
+
+Taking the endpoint over is not a single attempt. If the bind is refused because
+another session won the race, or because an unrelated program is holding the port, the
+session retries with a capped backoff (250 ms to 5 s) and re-decides each time: a live
+owner that has published its record is attached to, a freed port is taken over. A
+machine running the endpoint therefore recovers on its own, without a command, at most
+one renewal interval after the owner disappears. `stop` cancels the retries for good.
 
 ## Failure modes
 
@@ -63,7 +73,7 @@ advertising its link and tries to take the endpoint over itself.
 | Record missing or for another address | The port belongs to something else. The notice names the error code and the address; nothing is killed and nothing is taken over. |
 | Record present, pid dead or control plane silent | Reported as such, naming the pid. The record is removed only when that pid is verifiably dead. |
 | Client stopped | Unregisters and leaves the owner serving. |
-| Owner stopped or shut down | The record is withdrawn, so the next session can become the owner. |
+| Owner stopped, shut down or killed | The record is withdrawn (or proved stale), and a client that was attached takes the endpoint over on its own within about one renewal interval — no command, no restart. |
 | Configuration directory not writable | The owner still serves its own canvas, `/canvas-lan:status` warns that the record could not be written, and other sessions cannot attach. |
 
 ## Exposure

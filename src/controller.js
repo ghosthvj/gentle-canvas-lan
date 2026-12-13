@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createCanvasRegistry } from './config.js';
 import { createCanvasProxy } from './proxy.js';
-import { createControlPlane, registerCanvas, renewCanvas, unregisterCanvas } from './control.js';
+import { canvasCode, createControlPlane, registerCanvas, renewCanvas, unregisterCanvas } from './control.js';
 import {
   defaultDiscoveryPath, EndpointBusyError, isProcessAlive, probeOwner,
   readDiscovery, removeDiscovery, writeDiscovery,
@@ -30,10 +30,11 @@ export function createController({ config, createProxy = createCanvasProxy, prob
   discoveryPath = defaultDiscoveryPath(), isAlive = isProcessAlive, probeRecord = probeOwner,
   fetchImpl = fetch, createControl = createControlPlane, maxRegistrations }) {
   const registry = createCanvasRegistry();
-  // Short capability for the canvas this session registers. It is re-minted on
-  // every registration, so a rotated canvas gets its own link instead of
-  // inheriting one that pointed at the canvas it replaced.
-  let shortCode = randomBytes(8).toString('hex');
+  // Short capability for the canvas this session serves. It is derived from the
+  // canvas token, not minted per process: a rotated canvas gets its own link
+  // instead of inheriting one that pointed at the canvas it replaced, and the link
+  // survives a handover to another session serving the same canvas.
+  let shortCode = canvasCode(randomBytes(8).toString('hex'));
   // Per-process identity: the record an owner publishes and the identity a
   // client presents to the owner's control plane are the same session marker.
   const instanceId = randomBytes(12).toString('base64url');
@@ -92,30 +93,54 @@ export function createController({ config, createProxy = createCanvasProxy, prob
     };
   };
   // The owner admits a registration as a lease, so the client has to keep it
-  // alive. A failed renewal means the owner is gone: after two misses the dead
-  // registration is dropped and the session tries to take the endpoint over.
+  // alive. A renewal that failed is only a suspicion: the owner answers its own
+  // health route, so one loopback probe replaces the blind interval that used to
+  // be spent waiting for a second miss.
   const stopLease = () => {
     if (lease) { clearInterval(lease); lease = null; }
+  };
+  // Recovery delays are capped, not capped in count: a session that lost the bind
+  // must never become a LAN-less process waiting for a human, and another session
+  // winning the endpoint is an ordinary outcome this loop resolves by attaching.
+  const RECOVERY_DELAYS = [250, 500, 1000, 2000, 5000];
+  const pause = ms => new Promise(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
+  // One recovery loop per session: an overlapping lease tick may detach again
+  // while a probe is in flight, and two loops would fight over the same port.
+  let recovering = false;
+  const recover = async ticket => {
+    if (recovering) return;
+    recovering = true;
+    try {
+      for (let attempt = 0; enabled && !disposed && ticket === generation; attempt++) {
+        const state = await ensure(ticket).catch(() => null);
+        if (state?.running) return;
+        await pause(RECOVERY_DELAYS[Math.min(attempt, RECOVERY_DELAYS.length - 1)]);
+      }
+    } finally {
+      recovering = false;
+    }
   };
   const startLease = attached => {
     stopLease();
     if (!attached?.canvasId || !attached.record) return;
     const ttl = config.leaseTtlMs ?? 30000;
-    const every = Math.max(25, Math.min(config.leaseRenewMs ?? 10000, Math.floor(ttl / 2)));
-    let misses = 0;
+    const every = Math.max(25, Math.min(config.leaseRenewMs ?? 3000, Math.floor(ttl / 2)));
     lease = setInterval(() => {
       void renewCanvas(attached.record, attached.canvasId, instanceId, { fetchImpl })
         .then(ok => ok, () => false)
-        .then(ok => {
-          if (ok) { misses = 0; return; }
-          // Two misses, not one: a single hiccup must not detach a session that
-          // is still attached. Two means the owner is gone.
-          if (++misses < 2) return;
+        .then(async ok => {
+          if (ok) return;
+          // A renewal can fail for a bucket limit, a timeout or a busy loopback
+          // socket while the owner is perfectly alive. Witness it instead of
+          // counting: an owner that answers health is never declared gone.
+          if (await probeRecord(attached.record).catch(() => false)) return;
           stopLease();
           // Stop advertising a registration nobody renews, then try to take the
-          // endpoint over ourselves — that is the re-resolution S14 requires.
+          // endpoint over ourselves. A refused bind is retried rather than
+          // swallowed: the sibling that won the race is attached to on the next
+          // attempt, and a foreign listener is waited out until it lets go.
           client = null;
-          if (enabled && !disposed) void ensure(generation).catch(() => {});
+          if (enabled && !disposed) void recover(generation);
         });
     }, every);
     lease.unref?.();
@@ -308,7 +333,7 @@ export function createController({ config, createProxy = createCanvasProxy, prob
       if (disposed) return status();
       const target = registry.register(url);
       if (enable) enabled = true;
-      shortCode = randomBytes(8).toString('hex');
+      shortCode = canvasCode(target.token);
       proxy?.setTarget(target, shortCode);
       return enabled ? ensure(generation) : status();
     },

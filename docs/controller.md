@@ -16,8 +16,9 @@ construction time. `createProxy` and `probeCanvas` are injection seams for tests
   nothing answers, revoke it and clear the proxy target so no stale link is
   advertised. Returns a boolean and is safe to repeat.
 - `status()` — `{running, enabled, port, localUrl, lanUrl, shortUrl}`. `shortUrl` is
-  the stable `/s/<16-hex>` capability for this session and redirects to whichever
-  canvas is registered.
+  the stable `/s/<16-hex>` capability for the registered canvas — derived from its
+  token, so another session serving that canvas advertises the same link — and it
+  redirects to whichever canvas is registered.
 - `clearCanvas()` — drop the registration and the proxy target, keeping the listener.
 - `stop()` — disable automatic startup, invalidate pending starts, close the listener.
 - `shutdown()` — clear the registration and dispose the controller permanently.
@@ -33,6 +34,12 @@ touching another process.
 Rotating the canvas updates the target, never the listener, and closes the active
 streams of the previous canvas. `stop()` keeps a valid registration for a later
 start; `shutdown()` clears it.
+
+A client session that loses its owner recovers by itself: the first renewal the owner
+fails to answer is confirmed with one health probe, and the takeover that follows
+retries with capped backoff until it either attaches to the session that won the race
+or binds the freed endpoint. Losing that race is a delay, never a terminal state, and
+`stop()` cancels the retries through the same generation ticket that cancels a start.
 
 ## Limits
 

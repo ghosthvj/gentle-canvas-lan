@@ -28,10 +28,12 @@ and tokens match `[A-Za-z0-9_-]{16,128}`. Invalid descriptors throw
 streams; an equivalent registration leaves them running.
 
 When a code is supplied with a registration, `GET /s/<code>` answers `302` to that
-registration's canvas path without reaching upstream. **Codes are per registration**, so
-two live canvases keep two links: a code is stable while its registration lives and is
-released when it is replaced, revoked or reaped. A missing or unknown code is `404`, no
-owner canvas is `502`, and only `GET` redirects.
+registration's canvas path without reaching upstream. **Codes are per canvas**, so
+two live canvases keep two links: the code is derived from the canvas token, which makes
+it independent of the process that serves it — the link a session advertised keeps
+working when another session becomes the owner. It is released when the registration is
+revoked or reaped. A missing or unknown code is `404`, no owner canvas is `502`, and only
+`GET` redirects.
 
 `GET /` answers a small HTML index of the live canvases — slug, age and short link —
 with `cache-control: no-store` and a `default-src 'none'` policy. It is emitted from
